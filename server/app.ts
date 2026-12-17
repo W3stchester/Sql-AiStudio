@@ -21,19 +21,17 @@ import { geolocate } from './geoip.ts'
 import {
   ALGORITHMS,
   DEFAULT_MODEL_ID,
-  detectWithDefault,
   detectionResult,
-  evaluatePredictions,
   fingerprint,
   loadDefaultArtifacts,
   loadMetricsJson,
   MAX_QUERY,
   nowIso,
-  scoreQueries,
   validateModel,
   type DatasetRow,
   type PortableModel,
 } from './ml.ts'
+import { PythonMlBridge } from './pythonMl.ts'
 import {
   assertSafeLogPath,
   discoverLogSources,
@@ -339,8 +337,11 @@ export function createApiApp(options: AppOptions = {}): { app: Express; store: M
     limits: { fileSize: MAX_BATCH_FILE_BYTES },
   })
 
+  const pythonMl = new PythonMlBridge(baseDir)
+
   const batchJobs = new BatchJobManager({
     rootDir: join(tmpdir(), `sql-sniffer-batch-${randomUUID().slice(0, 8)}`),
+    pythonBridge: pythonMl,
   })
 
   const resolveBatchOwnerId = (ctx: RequestAuthContext): string => {
@@ -431,13 +432,13 @@ export function createApiApp(options: AppOptions = {}): { app: Express; store: M
     return { modelId: resolvedId, portable: validateModel(supplied) }
   }
 
-  const runDetection = (query: string, modelIdInput?: unknown, supplied?: unknown, useServerStorage = true) => {
+  const runDetection = async (query: string, modelIdInput?: unknown, supplied?: unknown, useServerStorage = true) => {
     const { modelId, portable } = selectModel(modelIdInput, supplied, useServerStorage)
     if (!portable) {
-      return detectWithDefault(query, baseDir)
+      return pythonMl.detectDefault(query, baseDir)
     }
-    const prob = scoreQueries(portable, [query])[0]
-    return detectionResult(query, prob, modelId)
+    const probs = await pythonMl.scoreQueries(portable, [query])
+    return detectionResult(query, probs[0] ?? 0, modelId)
   }
 
   // ---- Authentication, Session & Single-Superadmin RBAC API ----
@@ -647,7 +648,7 @@ export function createApiApp(options: AppOptions = {}): { app: Express; store: M
   })
 
   // ---- Health & Model Metadata ----
-  app.get('/api/health', (_req: Request, res: Response) => {
+  app.get('/api/health', async (_req: Request, res: Response) => {
     const defaults = loadDefaultArtifacts(baseDir)
     const activeId = store.activeModel()
     let activeName = 'Default Logistic Regression'
@@ -666,10 +667,14 @@ export function createApiApp(options: AppOptions = {}): { app: Express; store: M
         }
       }
     }
+    const mlInfo = await pythonMl.info()
     res.json({
       status: 'ok',
       version: VERSION,
       model_loaded: Object.keys(defaults).length > 0,
+      ml_engine: mlInfo.engine,
+      ml_backend: mlInfo.backend,
+      python_version: mlInfo.python_version,
       active_model_id: activeId,
       active_model_name: activeName,
       active_model_algorithm: activeAlgorithm,
@@ -860,6 +865,7 @@ export function createApiApp(options: AppOptions = {}): { app: Express; store: M
           portable,
           baseDir,
           fileName,
+          pythonBridge: pythonMl,
         }),
       )
       res.json(response)
@@ -1145,7 +1151,7 @@ export function createApiApp(options: AppOptions = {}): { app: Express; store: M
   })
 
   // ---- Model Lab API ----
-  const trainingJobs = new TrainingJobManager()
+  const trainingJobs = new TrainingJobManager({ baseDir })
 
   app.use('/api/model-lab', (_req, res, next) => {
     res.set('Cache-Control', 'no-store')
@@ -1304,14 +1310,15 @@ export function createApiApp(options: AppOptions = {}): { app: Express; store: M
       }
 
       const probs = await defaultScheduler.run(TaskPriority.NORMAL, 'Model Evaluation', () =>
-        scoreQueries(record.model, distinct.map((r) => r[0])),
+        pythonMl.scoreQueries(record.model, distinct.map((r) => r[0])),
       )
+      const metrics = await pythonMl.evaluate(distinct, probs)
       const result = {
         id: randomUUID().replace(/-/g, ''),
         created: nowIso(),
         source: title,
         excluded: rows.length - distinct.length,
-        ...evaluatePredictions(distinct, probs),
+        ...metrics,
       }
       store.addModelTest(runId, result)
       res.json({ result })
@@ -1381,11 +1388,11 @@ export function createApiApp(options: AppOptions = {}): { app: Express; store: M
 
   const MAX_PARTIAL_LINE_BYTES = 65_536
 
-  const recordLogLine = (
+  const recordLogLine = async (
     line: string,
     parameter: string,
     meta: { logSource: string; logPath: string; domain?: string | null },
-  ): boolean => {
+  ): Promise<boolean> => {
     if (isInlineScan(line)) return false
     const parsed = parseRequestLine(line)
     if (!parsed) return false
@@ -1403,7 +1410,7 @@ export function createApiApp(options: AppOptions = {}): { app: Express; store: M
     }
     if (!query) return false
     const truncated = query.slice(0, MAX_QUERY)
-    const result = runDetection(truncated, undefined, undefined, true)
+    const result = await runDetection(truncated, undefined, undefined, true)
     const event: Omit<StoredEvent, 'id' | 'record_key'> = {
       ...result,
       ...geolocate(parsed.ip),
@@ -1606,7 +1613,7 @@ export function createApiApp(options: AppOptions = {}): { app: Express; store: M
     }
 
     monitorState.timer = setInterval(() => {
-      void defaultScheduler.run(TaskPriority.CRITICAL, 'Log Source Scan', () => {
+      void defaultScheduler.run(TaskPriority.CRITICAL, 'Log Source Scan', async () => {
         let readableWatchers = 0
         for (const watcher of monitorState.watchers.values()) {
           try {
@@ -1622,33 +1629,34 @@ export function createApiApp(options: AppOptions = {}): { app: Express; store: M
               const toRead = Math.min(65536, st.size - watcher.offset)
               const buf = Buffer.alloc(toRead)
               const fd = openSync(watcher.path, 'r')
+              let parts: string[] = []
               try {
                 const bytesRead = readSync(fd, buf, 0, toRead, watcher.offset)
                 watcher.offset += bytesRead
                 const text = watcher.partial + buf.subarray(0, bytesRead).toString('utf8')
-                const parts = text.split('\n')
+                parts = text.split('\n')
                 const remainder = parts.pop() ?? ''
                 watcher.partial =
                   remainder.length > MAX_PARTIAL_LINE_BYTES
                     ? remainder.slice(-MAX_PARTIAL_LINE_BYTES)
                     : remainder
-                for (const line of parts) {
-                  if (!line.trim()) continue
-                  watcher.lines++
-                  try {
-                    const added = recordLogLine(line + '\n', monitorState.parameter, {
-                      logSource: watcher.label,
-                      logPath: watcher.path,
-                      domain: watcher.domain,
-                    })
-                    if (added) watcher.recorded++
-                  } catch {
-                    watcher.error = 'A line could not be processed. Check log format and detector.'
-                    monitorState.error = watcher.error
-                  }
-                }
               } finally {
                 closeSync(fd)
+              }
+              for (const line of parts) {
+                if (!line.trim()) continue
+                watcher.lines++
+                try {
+                  const added = await recordLogLine(line + '\n', monitorState.parameter, {
+                    logSource: watcher.label,
+                    logPath: watcher.path,
+                    domain: watcher.domain,
+                  })
+                  if (added) watcher.recorded++
+                } catch {
+                  watcher.error = 'A line could not be processed. Check log format and detector.'
+                  monitorState.error = watcher.error
+                }
               }
             }
           } catch {
@@ -2166,6 +2174,7 @@ export function createApiApp(options: AppOptions = {}): { app: Express; store: M
       stopMonitor()
       trainingJobs.cancelAll()
       batchJobs.cancelAll()
+      pythonMl.stop()
       stopTelegramListener()
       stopBackupScheduler()
       if (ownsStore) {

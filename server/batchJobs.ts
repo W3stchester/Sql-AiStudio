@@ -28,6 +28,7 @@ import {
   type PortableModel,
 } from './ml.ts'
 import { defaultScheduler, TaskPriority, type PriorityTaskScheduler } from './priorityScheduler.ts'
+import type { PythonMlBridge } from './pythonMl.ts'
 
 /** Silent server-side safety ceiling (1 GiB). Intentionally not displayed as a hard limit in the UI. */
 export const MAX_BATCH_STREAM_BYTES = 1024 * 1024 * 1024
@@ -544,10 +545,12 @@ export class BatchJobManager {
   private readonly userLatestJob = new Map<string, string>()
   private readonly rootDir: string
   private readonly scheduler: PriorityTaskScheduler
+  private readonly pythonBridge?: PythonMlBridge
 
-  constructor(options: { rootDir: string; scheduler?: PriorityTaskScheduler }) {
+  constructor(options: { rootDir: string; scheduler?: PriorityTaskScheduler; pythonBridge?: PythonMlBridge }) {
     this.rootDir = resolve(options.rootDir)
     this.scheduler = options.scheduler ?? defaultScheduler
+    this.pythonBridge = options.pythonBridge
     mkdirSync(this.rootDir, { recursive: true })
   }
 
@@ -1110,9 +1113,13 @@ export class BatchJobManager {
       const sliceQueries: string[] = []
       for (let i = start; i < end; i++) sliceQueries.push(rows[i].query)
 
-      const probs = job.portable
-        ? scoreQueries(job.portable, sliceQueries)
-        : sliceQueries.map((q) => detectWithDefault(q, job.baseDir).confidence)
+      const probs = this.pythonBridge
+        ? job.portable
+          ? await this.pythonBridge.scoreQueries(job.portable, sliceQueries)
+          : (await this.pythonBridge.detectDefaultBatch(sliceQueries, job.baseDir)).map((d) => d.confidence)
+        : job.portable
+          ? scoreQueries(job.portable, sliceQueries)
+          : sliceQueries.map((q) => detectWithDefault(q, job.baseDir).confidence)
 
       let ndjsonBatch = ''
       for (let k = 0; k < probs.length; k++) {

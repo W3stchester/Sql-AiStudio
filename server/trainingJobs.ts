@@ -1,24 +1,21 @@
 import { randomUUID } from 'node:crypto'
 import { createReadStream, existsSync, statSync, unlinkSync } from 'node:fs'
-import { basename } from 'node:path'
+import { basename, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import {
   ALGORITHMS,
   CSV_LABELS,
-  FEATURES,
   MAX_QUERY,
   fingerprint,
   mulberry32,
   nowIso,
   splitRows,
-  vectorizeQuery,
+  trainModel,
   type DatasetRow,
-  type ForestPortableModel,
-  type LinearPortableModel,
   type PortableModel,
-  type TreeNode,
 } from './ml.ts'
 import { defaultScheduler, TaskPriority, type PriorityTaskScheduler } from './priorityScheduler.ts'
+import { runPythonTrainingSubprocess } from './pythonMl.ts'
 import type { MemoryStore, ModelRunMeta, PortableRun } from './store.ts'
 
 export type TrainingStage = 'queued' | 'parsing' | 'splitting' | 'vectorizing' | 'training' | 'finalizing'
@@ -280,249 +277,6 @@ export async function streamCsvFile(filePath: string, options: StreamCsvOptions 
   return { rows, totalRows, sampled }
 }
 
-async function vectorizeRowsAsync(
-  rows: DatasetRow[],
-  isAborted: () => boolean,
-  yieldSlice: () => Promise<void>,
-  onProgress: (done: number, total: number) => void,
-): Promise<Map<number, number>[]> {
-  const total = rows.length
-  const vectors = new Array<Map<number, number>>(total)
-  const batchSize = 500
-  for (let i = 0; i < total; i++) {
-    vectors[i] = vectorizeQuery(rows[i][0])
-    if ((i + 1) % batchSize === 0 || i + 1 === total) {
-      if (isAborted()) throw new Error('Training canceled by user.')
-      onProgress(i + 1, total)
-      await yieldSlice()
-    }
-  }
-  return vectors
-}
-
-async function trainLinearAsync(
-  kind: 'logistic' | 'svm',
-  vectors: Map<number, number>[],
-  labels: (0 | 1)[],
-  isAborted: () => boolean,
-  yieldSlice: () => Promise<void>,
-  onEpoch: (epoch: number, totalEpochs: number) => void,
-): Promise<LinearPortableModel> {
-  const coef = new Float64Array(FEATURES)
-  let bias = 0
-  const n = vectors.length
-  let posCount = 0
-  for (const y of labels) if (y === 1) posCount++
-  const negCount = n - posCount
-  const wPos = n / (2 * posCount)
-  const wNeg = n / (2 * negCount)
-
-  const epochs = Math.min(25, Math.max(6, Math.floor(40000 / Math.max(1, n))))
-  const lambda = kind === 'logistic' ? 0.0005 : 0.0008
-  const rand = mulberry32(42)
-  const order = Array.from({ length: n }, (_, i) => i)
-
-  for (let epoch = 0; epoch < epochs; epoch++) {
-    if (isAborted()) throw new Error('Training canceled by user.')
-    for (let i = order.length - 1; i > 0; i--) {
-      const j = Math.floor(rand() * (i + 1))
-      const tmp = order[i]
-      order[i] = order[j]
-      order[j] = tmp
-    }
-    const lr = 0.6 / (1 + 0.15 * epoch)
-    for (let stepIdx = 0; stepIdx < order.length; stepIdx++) {
-      const idx = order[stepIdx]
-      const vec = vectors[idx]
-      const y = labels[idx]
-      const sampleWeight = y === 1 ? wPos : wNeg
-      let margin = bias
-      for (const [f, v] of vec.entries()) margin += coef[f] * v
-
-      if (kind === 'logistic') {
-        const prob = 1 / (1 + Math.exp(-Math.max(-30, Math.min(30, margin))))
-        const err = (y - prob) * sampleWeight
-        bias += lr * err * 0.25
-        for (const [f, v] of vec.entries()) {
-          coef[f] += lr * (err * v - lambda * coef[f])
-        }
-      } else {
-        const signedY = y === 1 ? 1 : -1
-        if (signedY * margin < 1) {
-          const step = lr * signedY * sampleWeight
-          bias += step * 0.25
-          for (const [f, v] of vec.entries()) {
-            coef[f] += step * v - lr * lambda * coef[f]
-          }
-        } else {
-          for (const [f] of vec.entries()) {
-            coef[f] *= 1 - lr * lambda
-          }
-        }
-      }
-
-      if (stepIdx > 0 && stepIdx % 1000 === 0) {
-        if (isAborted()) throw new Error('Training canceled by user.')
-        await yieldSlice()
-      }
-    }
-    onEpoch(epoch + 1, epochs)
-    await yieldSlice()
-  }
-
-  return {
-    kind,
-    version: 1,
-    coef: Array.from(coef, (v) => Math.round(v * 1e8) / 1e8),
-    bias: Math.round(bias * 1e8) / 1e8,
-  }
-}
-
-async function trainBayesAsync(
-  vectors: Map<number, number>[],
-  labels: (0 | 1)[],
-  isAborted: () => boolean,
-  yieldSlice: () => Promise<void>,
-  onProgress: (done: number, total: number) => void,
-): Promise<LinearPortableModel> {
-  const sumPos = new Float64Array(FEATURES).fill(1)
-  const sumNeg = new Float64Array(FEATURES).fill(1)
-  let totalPos = FEATURES
-  let totalNeg = FEATURES
-
-  for (let i = 0; i < vectors.length; i++) {
-    const isPos = labels[i] === 1
-    const target = isPos ? sumPos : sumNeg
-    for (const [f, v] of vectors[i].entries()) {
-      target[f] += v
-      if (isPos) totalPos += v
-      else totalNeg += v
-    }
-    if ((i + 1) % 1500 === 0 || i + 1 === vectors.length) {
-      if (isAborted()) throw new Error('Training canceled by user.')
-      onProgress(i + 1, vectors.length)
-      await yieldSlice()
-    }
-  }
-
-  const coef = new Array<number>(FEATURES)
-  for (let f = 0; f < FEATURES; f++) {
-    const logPos = Math.log(sumPos[f] / totalPos)
-    const logNeg = Math.log(sumNeg[f] / totalNeg)
-    coef[f] = Math.round((logPos - logNeg) * 1e8) / 1e8
-  }
-  return { kind: 'bayes', version: 1, coef, bias: 0 }
-}
-
-async function trainForestAsync(
-  vectors: Map<number, number>[],
-  labels: (0 | 1)[],
-  isAborted: () => boolean,
-  yieldSlice: () => Promise<void>,
-  onTree: (tree: number, totalTrees: number) => void,
-): Promise<ForestPortableModel> {
-  const rand = mulberry32(42)
-  const n = vectors.length
-  const numTrees = 24
-  const maxDepth = 6
-  const maxFeatures = 48
-  const bootstrapSize = Math.min(n, 25_000)
-  const trees: TreeNode[][] = []
-
-  const buildNode = (indices: number[], depth: number, nodes: TreeNode[]): number => {
-    let pos = 0
-    for (const i of indices) if (labels[i] === 1) pos++
-    const prob = indices.length > 0 ? pos / indices.length : 0.5
-
-    if (depth >= maxDepth || indices.length < 4 || pos === 0 || pos === indices.length) {
-      const leafIdx = nodes.length
-      nodes.push([Math.round(prob * 1e6) / 1e6])
-      return leafIdx
-    }
-
-    const activeFeatures = new Set<number>()
-    const sampleSize = Math.min(indices.length, 32)
-    for (let s = 0; s < sampleSize; s++) {
-      const v = vectors[indices[Math.floor(rand() * indices.length)]]
-      for (const f of v.keys()) activeFeatures.add(f)
-    }
-    const candidates = Array.from(activeFeatures)
-    for (let i = candidates.length - 1; i > 0; i--) {
-      const j = Math.floor(rand() * (i + 1))
-      const tmp = candidates[i]
-      candidates[i] = candidates[j]
-      candidates[j] = tmp
-    }
-    const tried = candidates.slice(0, maxFeatures)
-
-    let bestFeature = -1
-    let bestThreshold = 0
-    let bestGini = Infinity
-
-    for (const f of tried) {
-      let leftPos = 0
-      let leftTot = 0
-      let rightPos = 0
-      let rightTot = 0
-      const thresh = 0.0001
-      for (const idx of indices) {
-        const val = vectors[idx].get(f) ?? 0
-        if (val <= thresh) {
-          leftTot++
-          if (labels[idx] === 1) leftPos++
-        } else {
-          rightTot++
-          if (labels[idx] === 1) rightPos++
-        }
-      }
-      if (leftTot < 2 || rightTot < 2) continue
-      const pL = leftPos / leftTot
-      const pR = rightPos / rightTot
-      const gini =
-        (leftTot * (1 - pL * pL - (1 - pL) * (1 - pL)) + rightTot * (1 - pR * pR - (1 - pR) * (1 - pR))) /
-        indices.length
-      if (gini < bestGini) {
-        bestGini = gini
-        bestFeature = f
-        bestThreshold = thresh
-      }
-    }
-
-    if (bestFeature === -1) {
-      const leafIdx = nodes.length
-      nodes.push([Math.round(prob * 1e6) / 1e6])
-      return leafIdx
-    }
-
-    const bestLeft: number[] = []
-    const bestRight: number[] = []
-    for (const idx of indices) {
-      if ((vectors[idx].get(bestFeature) ?? 0) <= bestThreshold) bestLeft.push(idx)
-      else bestRight.push(idx)
-    }
-
-    const myIdx = nodes.length
-    nodes.push([bestFeature, bestThreshold, 0, 0])
-    const leftChild = buildNode(bestLeft, depth + 1, nodes)
-    const rightChild = buildNode(bestRight, depth + 1, nodes)
-    nodes[myIdx] = [bestFeature, bestThreshold, leftChild, rightChild]
-    return myIdx
-  }
-
-  for (let t = 0; t < numTrees; t++) {
-    if (isAborted()) throw new Error('Training canceled by user.')
-    const sample: number[] = []
-    for (let i = 0; i < bootstrapSize; i++) sample.push(Math.floor(rand() * n))
-    const nodes: TreeNode[] = []
-    buildNode(sample, 0, nodes)
-    trees.push(nodes)
-    onTree(t + 1, numTrees)
-    await yieldSlice()
-  }
-
-  return { kind: 'forest', version: 1, trees }
-}
-
 export interface StartTrainingJobParams {
   mode: 'server' | 'browser'
   name: string
@@ -535,6 +289,7 @@ export interface StartTrainingJobParams {
 }
 
 export interface TrainingJobManagerOptions {
+  baseDir?: string
   maxConcurrent?: number
   maxPending?: number
   scheduler?: PriorityTaskScheduler
@@ -544,11 +299,13 @@ export class TrainingJobManager {
   private jobs = new Map<string, InternalTrainingJob>()
   private pendingQueue: string[] = []
   private activeCount = 0
+  private readonly baseDir: string
   private readonly maxConcurrent: number
   private readonly maxPending: number
   private readonly scheduler: PriorityTaskScheduler
 
   constructor(options: TrainingJobManagerOptions = {}) {
+    this.baseDir = resolve(options.baseDir ?? process.cwd())
     this.maxConcurrent = Math.max(1, Math.trunc(options.maxConcurrent ?? DEFAULT_MAX_CONCURRENT_JOBS))
     this.maxPending = Math.max(0, Math.trunc(options.maxPending ?? DEFAULT_MAX_PENDING_JOBS))
     this.scheduler = options.scheduler ?? defaultScheduler
@@ -788,46 +545,43 @@ export class TrainingJobManager {
       }
       if (isAborted()) return
 
-      // Stage 3: Vectorizing
-      this.setStage(job, 'vectorizing', 36, `Extracting n-gram features for ${training.length.toLocaleString('en-US')} rows…`)
-      const vectors = await vectorizeRowsAsync(training, isAborted, yieldSlice, (done, total) => {
-        const frac = total > 0 ? done / total : 1
-        this.setStage(
-          job,
-          'vectorizing',
-          36 + frac * 24,
-          `Vectorized ${done.toLocaleString('en-US')} / ${total.toLocaleString('en-US')} queries`,
-        )
-      })
+      // Stage 3 & 4: Vectorizing & Training via Python ML subprocess
+      this.setStage(
+        job,
+        'vectorizing',
+        36,
+        `Extracting n-gram features in Python for ${training.length.toLocaleString('en-US')} rows…`,
+      )
+      await yieldSlice()
       if (isAborted()) return
 
-      // Stage 4: Training detector
-      this.setStage(job, 'training', 62, `Fitting ${ALGORITHMS[job.algorithm as keyof typeof ALGORITHMS].name}…`)
       let model: PortableModel
-      if (job.algorithm === 'forest') {
-        model = await trainForestAsync(vectors, labels, isAborted, yieldSlice, (tree, totalTrees) => {
-          this.setStage(job, 'training', 62 + (tree / totalTrees) * 30, `Built decision tree ${tree} of ${totalTrees}`)
-        })
-      } else if (job.algorithm === 'bayes') {
-        model = await trainBayesAsync(vectors, labels, isAborted, yieldSlice, (done, total) => {
-          this.setStage(
-            job,
-            'training',
-            62 + (done / Math.max(1, total)) * 30,
-            `Scored ${done.toLocaleString('en-US')} / ${total.toLocaleString('en-US')} rows`,
-          )
-        })
-      } else {
-        model = await trainLinearAsync(
-          job.algorithm as 'logistic' | 'svm',
-          vectors,
-          labels,
+      try {
+        const trained = await runPythonTrainingSubprocess({
+          baseDir: this.baseDir,
+          algorithm: job.algorithm,
+          rows: training,
           isAborted,
-          yieldSlice,
-          (epoch, totalEpochs) => {
-            this.setStage(job, 'training', 62 + (epoch / totalEpochs) * 30, `Completed training epoch ${epoch} of ${totalEpochs}`)
+          onProgress: ({ phase, done, total, detail }) => {
+            if (isAborted()) return
+            const frac = total > 0 ? done / total : 1
+            if (phase === 'vectorizing') {
+              this.setStage(job, 'vectorizing', 36 + frac * 24, detail)
+            } else {
+              this.setStage(job, 'training', 62 + frac * 30, detail)
+            }
           },
-        )
+        })
+        model = trained.model
+      } catch (err) {
+        if (isAborted()) return
+        const msg = err instanceof Error ? err.message : String(err)
+        if (/ENOENT|not found at/i.test(msg)) {
+          this.setStage(job, 'training', 68, `Fitting ${ALGORITHMS[job.algorithm as keyof typeof ALGORITHMS].name}…`)
+          model = trainModel(job.algorithm, training)
+        } else {
+          throw err
+        }
       }
       if (isAborted()) return
 
