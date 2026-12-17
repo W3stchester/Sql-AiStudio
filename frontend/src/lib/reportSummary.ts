@@ -205,6 +205,15 @@ export function summarizeAppliedFilters(query?: EventQuery): AppliedFilterItem[]
   if (query.search?.trim()) {
     items.push({ key: 'search', label: 'Search', value: query.search.trim() })
   }
+  if (query.sources?.length) {
+    items.push({
+      key: 'sources',
+      label: 'Sources',
+      value: query.sources
+        .map((s) => (s === 'query_scan' ? 'Query Scan' : s.replace(/^log:/, '').replace(/^log_name:/, '')))
+        .join(', '),
+    })
+  }
   return items
 }
 

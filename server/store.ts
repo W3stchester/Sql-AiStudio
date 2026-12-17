@@ -80,6 +80,28 @@ export interface EventFilterParams {
   until?: string
   alerted?: string
   before_id?: number
+  sources?: string[]
+}
+
+export interface TelemetrySourceOption {
+  id: string
+  label: string
+  sublabel?: string
+  kind: 'query_scan' | 'log'
+  count: number
+}
+
+export function getEventSourceKey(ev: {
+  source?: string | null
+  log_source?: string | null
+  log_path?: string | null
+}): string {
+  if (ev.log_path && ev.log_path.trim()) return `log:${ev.log_path.trim()}`
+  if (ev.source === 'monitor' || ev.source === 'access_log') {
+    const label = ev.log_source?.trim()
+    return label ? `log_name:${label}` : 'log_name:Server Log Monitor'
+  }
+  return 'query_scan'
 }
 
 export interface ClearEventsFilter {
@@ -488,6 +510,19 @@ export class MemoryStore {
     return this.events.find((ev) => ev.id === eventId) ?? null
   }
 
+  deleteEventById(eventId: number): boolean {
+    const idx = this.events.findIndex((ev) => ev.id === eventId)
+    if (idx < 0) return false
+    this.events.splice(idx, 1)
+    if (this.events.length === 0) {
+      this.nextEventId = 1
+    }
+    if (this.db) {
+      this.db.prepare('DELETE FROM events WHERE id = ?').run(eventId)
+    }
+    return true
+  }
+
   allEvents(): StoredEvent[] {
     return [...this.events]
   }
@@ -580,10 +615,12 @@ export class MemoryStore {
 
   eventPage(limit: number, offset: number, filters: EventFilterParams = {}): { events: StoredEvent[]; total: number } {
     const search = filters.search?.trim().toLowerCase() || ''
+    const allowedSources = filters.sources !== undefined ? new Set(filters.sources) : null
     const filtered: StoredEvent[] = []
 
     for (let i = this.events.length - 1; i >= 0; i--) {
       const ev = this.events[i]
+      if (allowedSources && !allowedSources.has(getEventSourceKey(ev))) continue
       if (filters.verdict === 'Suspicious' || filters.verdict === 'Normal') {
         if (ev.verdict !== filters.verdict) continue
       }
@@ -619,20 +656,27 @@ export class MemoryStore {
     }
   }
 
-  getStats(now = new Date()) {
-    const total = this.events.length
+  getStats(now = new Date(), allowedSources?: string[] | null) {
+    const sourceFilter = Array.isArray(allowedSources) ? new Set(allowedSources) : null
+    const scopedEvents = sourceFilter
+      ? this.events.filter((ev) => sourceFilter.has(getEventSourceKey(ev)))
+      : this.events
+    const total = scopedEvents.length
     let attacks = 0
     let alerts = 0
     const byTypeMap = new Map<string, number>()
     const byCountryMap = new Map<string, number>()
     const topIpMap = new Map<string, { count: number; country: string | null }>()
-    const bucketMap = new Map<string, { attacks: number; normal: number }>()
+    const bucketMap = new Map<number, { attacks: number; normal: number }>()
 
+    const BUCKET_MS = 30 * 60 * 1000
+    const endBucketMs = Math.floor(now.getTime() / BUCKET_MS) * BUCKET_MS
+    const startBucketMs = endBucketMs - 24 * 60 * 60 * 1000
     const start = new Date(now.getTime() - 24 * 60 * 60 * 1000)
     const startIso = eventTimestamp(start)
     const nowIso = eventTimestamp(now)
 
-    for (const ev of this.events) {
+    for (const ev of scopedEvents) {
       if (ev.prediction === 1) {
         attacks++
         const typeKey = ev.attack_type || 'Unknown'
@@ -649,28 +693,31 @@ export class MemoryStore {
       if (ev.alerted === 1) alerts++
 
       if (ev.ts >= startIso && ev.ts <= nowIso) {
-        const bucketKey = ev.ts.slice(0, 13)
-        const b = bucketMap.get(bucketKey) ?? { attacks: 0, normal: 0 }
-        if (ev.prediction === 1) b.attacks++
-        else b.normal++
-        bucketMap.set(bucketKey, b)
+        const parsedMs = Date.parse(ev.ts)
+        if (Number.isFinite(parsedMs)) {
+          const bucketMs = Math.floor(parsedMs / BUCKET_MS) * BUCKET_MS
+          const clampedMs = Math.max(startBucketMs, Math.min(endBucketMs, bucketMs))
+          const b = bucketMap.get(clampedMs) ?? { attacks: 0, normal: 0 }
+          if (ev.prediction === 1) b.attacks++
+          else b.normal++
+          bucketMap.set(clampedMs, b)
+        }
       }
     }
 
     const normal = total - attacks
     const timeseries: Array<{ bucket: string; hour: string; attacks: number; normal: number }> = []
-    const cursor = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth(), start.getUTCDate(), start.getUTCHours()))
-    while (cursor <= now) {
-      const isoHour = cursor.toISOString().slice(0, 13)
-      const counts = bucketMap.get(isoHour) ?? { attacks: 0, normal: 0 }
-      const hh = String(cursor.getUTCHours()).padStart(2, '0')
+    for (let ms = startBucketMs; ms <= endBucketMs; ms += BUCKET_MS) {
+      const d = new Date(ms)
+      const counts = bucketMap.get(ms) ?? { attacks: 0, normal: 0 }
+      const hh = String(d.getUTCHours()).padStart(2, '0')
+      const mm = String(d.getUTCMinutes()).padStart(2, '0')
       timeseries.push({
-        bucket: `${isoHour}:00Z`,
-        hour: `${hh}:00`,
+        bucket: eventTimestamp(d),
+        hour: `${hh}:${mm}`,
         attacks: counts.attacks,
         normal: counts.normal,
       })
-      cursor.setUTCHours(cursor.getUTCHours() + 1)
     }
 
     const by_type = Array.from(byTypeMap.entries())

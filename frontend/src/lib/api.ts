@@ -9,6 +9,8 @@ import type {
   ModelResponse,
   ScanEvent,
   StatsResponse,
+  TelemetrySourceOption,
+  TelemetrySourcesResponse,
 } from '../types'
 import { getAuthHeaders } from './auth'
 import type { EventQuery } from './eventFilters'
@@ -52,10 +54,62 @@ export function getEvents(
 export function getEventPage(query: EventQuery, limit: number, offset: number, signal?: AbortSignal, beforeId?: number) {
   const params = new URLSearchParams({ limit: String(limit), offset: String(offset) })
   for (const [key, value] of Object.entries(query)) {
-    if (value) params.set(key, value)
+    if (!value) continue
+    if (key === 'sources' && Array.isArray(value)) {
+      for (const src of value) {
+        if (src) params.append('source', src)
+      }
+    } else if (typeof value === 'string') {
+      params.set(key, value)
+    }
   }
   if (beforeId !== undefined) params.set('before_id', String(beforeId))
   return getJson<EventsResponse & { total: number }>(`/api/events?${params.toString()}`, signal)
+}
+
+export async function deleteEvent(id: number | string): Promise<{ deleted: boolean; id: number }> {
+  const res = await fetch(`/api/events/${encodeURIComponent(String(id))}`, {
+    method: 'DELETE',
+    credentials: 'include',
+    headers: { Accept: 'application/json', ...adminHeaders() },
+  })
+  const data = await res.json().catch(() => null)
+  if (!res.ok) {
+    throw new Error(data?.error || `Delete failed (${res.status})`)
+  }
+  return data as { deleted: boolean; id: number }
+}
+
+export function getTelemetrySources(signal?: AbortSignal): Promise<TelemetrySourcesResponse> {
+  return getJson<TelemetrySourcesResponse>('/api/telemetry-sources', signal)
+}
+
+export async function getTelemetryScope(signal?: AbortSignal): Promise<{ scope: string[] | null; sources: TelemetrySourceOption[] }> {
+  const res = await fetch('/api/preferences/telemetry-scope', {
+    signal,
+    credentials: 'include',
+    cache: 'no-store',
+    headers: { Accept: 'application/json', ...adminHeaders() },
+  })
+  const data = await res.json().catch(() => null)
+  if (!res.ok) {
+    throw new Error(data?.error || `Could not load telemetry scope (${res.status})`)
+  }
+  return data as { scope: string[] | null; sources: TelemetrySourceOption[] }
+}
+
+export async function updateTelemetryScope(scope: string[] | null): Promise<{ scope: string[] | null; sources: TelemetrySourceOption[] }> {
+  const res = await fetch('/api/preferences/telemetry-scope', {
+    method: 'PUT',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json', ...adminHeaders() },
+    body: JSON.stringify({ scope }),
+  })
+  const data = await res.json().catch(() => null)
+  if (!res.ok) {
+    throw new Error(data?.error || `Could not save telemetry scope (${res.status})`)
+  }
+  return data as { scope: string[] | null; sources: TelemetrySourceOption[] }
 }
 
 export async function postReset(signal?: AbortSignal): Promise<{ status: string; cleared: number }> {

@@ -2,6 +2,7 @@ import { Ellipsis } from 'lucide-react'
 import { useId, useState } from 'react'
 import type { TimeseriesBucket } from '../types'
 import { absoluteTime, tehranClock, thousands } from '../lib/format'
+import { computeTrendTickIndices, sliceTrendSeries } from '../lib/trendUtils'
 import AnimatedNumber from './AnimatedNumber'
 import ChoiceMenu from './ChoiceMenu'
 import { ChartSkeleton } from './Skeleton'
@@ -26,20 +27,20 @@ export default function Trend({ title, metric, timeseries, tone, loading, animKe
   const [hover, setHover] = useState<number | null>(null)
   const gradient = useId()
   const revealClip = useId()
-  const rows = timeseries.slice(-range.value)
+  const rows = sliceTrendSeries(timeseries, range.value)
   const sum = rows.reduce((total, row) => total + row[metric], 0)
   const peak = Math.max(1, ...rows.map((row) => row[metric]))
   const scale = 10 ** Math.floor(Math.log10(peak / 4))
   const step = Math.max(1, Math.ceil(peak / (4 * scale)) * scale)
   const max = step * 4
   const width = 450
-  const plot = { left: 34, right: 443, top: 10, bottom: 135 }
+  const plot = { left: 34, right: 434, top: 10, bottom: 135 }
   const getX = (index: number) => plot.left + (plot.right - plot.left) * index / Math.max(rows.length - 1, 1)
   const getY = (value: number) => plot.bottom - (plot.bottom - plot.top) * value / max
   const points = rows.map((row, index) => [getX(index), getY(row[metric])])
   const line = points.map(([x, y], index) => (index === 0 ? 'M ' : 'L ') + x + ' ' + y).join(' ')
   const area = points.length ? line + ' L ' + getX(points.length - 1) + ' ' + plot.bottom + ' H ' + plot.left + ' Z' : ''
-  const ticks = new Set(Array.from({ length: Math.min(6, rows.length) }, (_, index) => Math.round(index * (rows.length - 1) / Math.max(1, Math.min(6, rows.length) - 1))))
+  const ticks = new Set(computeTrendTickIndices(rows.length))
   const hoverRow = hover === null ? undefined : rows[hover]
   const drawKey = `${animKey ?? 'default'}:${range.value}`
 
@@ -122,7 +123,7 @@ export default function Trend({ title, metric, timeseries, tone, loading, animKe
                 </g>
               )}
               {rows.map((row, index) => ticks.has(index) && (
-                <text key={row.bucket} className="plot-label" x={getX(index)} y={154} textAnchor={index === 0 ? 'start' : index === rows.length - 1 ? 'end' : 'middle'}>{tehranClock(row.bucket)}</text>
+                <text key={row.bucket} className="plot-label" x={getX(index)} y={154} textAnchor="middle">{tehranClock(row.bucket)}</text>
               ))}
               {hover !== null && hoverRow && (
                 <g>

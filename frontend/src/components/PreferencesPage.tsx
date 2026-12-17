@@ -13,19 +13,23 @@ import {
   HardDrive,
   Loader2,
   Mail,
+  RefreshCw,
   RotateCcw,
+  ScanLine,
   Send,
+  Server,
   ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
   Trash2,
   Upload,
 } from 'lucide-react'
+import { getTelemetryScope, updateTelemetryScope } from '../lib/api'
 import { formatBytes, thousands } from '../lib/format'
 import { apiRequest } from '../lib/modelLab'
 import { adminHeaders } from '../lib/storage'
 import { toast } from '../lib/toastStore'
-import type { PreferencesSection } from '../types'
+import type { PreferencesSection, TelemetrySourceOption } from '../types'
 import ChoiceMenu from './ChoiceMenu'
 import Dialog from './Dialog'
 import ScheduledBackups from './ScheduledBackups'
@@ -34,6 +38,7 @@ type DataCategory = 'events' | 'connections' | 'backups' | 'users' | 'models' | 
 type SectionMergeStrategy = 'merge' | 'server' | 'backup'
 
 const PREF_SUBTABS: Array<{ id: PreferencesSection; label: string; icon: typeof Archive }> = [
+  { id: 'telemetry-scope', label: 'Telemetry Scope', icon: SlidersHorizontal },
   { id: 'manual-backup', label: 'Manual Backup', icon: Archive },
   { id: 'scheduled-backup', label: 'Scheduled Backup', icon: CalendarClock },
   { id: 'clear-history', label: 'Clear History', icon: Trash2 },
@@ -225,6 +230,15 @@ export default function PreferencesPage({
   })
   const [scheduledRefreshKey, setScheduledRefreshKey] = useState(0)
 
+  // ---- Section 0: Telemetry Scope state ----
+  const [scopeSources, setScopeSources] = useState<TelemetrySourceOption[]>([])
+  const [savedScope, setSavedScope] = useState<string[] | null>(null)
+  const [draftScope, setDraftScope] = useState<string[] | null>(null)
+  const [scopeLoading, setScopeLoading] = useState(false)
+  const [scopeSaving, setScopeSaving] = useState(false)
+  const [scopeMenuOpen, setScopeMenuOpen] = useState(false)
+  const scopeMenuRootRef = useRef<HTMLDivElement>(null)
+
   // ---- Section 1A: Manual Backup state ----
   const [backupCategories, setBackupCategories] = useState<Record<DataCategory, boolean>>({
     events: true,
@@ -308,6 +322,103 @@ export default function PreferencesPage({
       .catch(() => undefined)
     return () => controller.abort()
   }, [scheduledRefreshKey])
+
+  async function refreshScopeSources(signal?: AbortSignal) {
+    setScopeLoading(true)
+    try {
+      const res = await getTelemetryScope(signal)
+      if (signal?.aborted) return
+      setScopeSources(res.sources)
+      setSavedScope(res.scope)
+      setDraftScope(res.scope)
+    } catch (err) {
+      if (!signal?.aborted) {
+        toast.error('Telemetry scope unavailable', err instanceof Error ? err.message : 'Could not load telemetry sources.')
+      }
+    } finally {
+      if (!signal?.aborted) setScopeLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    if (activeSection !== 'telemetry-scope') return
+    const controller = new AbortController()
+    void refreshScopeSources(controller.signal)
+    return () => controller.abort()
+  }, [activeSection])
+
+  useEffect(() => {
+    if (!scopeMenuOpen) return
+    const handlePointerDown = (event: PointerEvent) => {
+      if (!scopeMenuRootRef.current?.contains(event.target as Node)) {
+        setScopeMenuOpen(false)
+      }
+    }
+    const handleKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === 'Escape') setScopeMenuOpen(false)
+    }
+    document.addEventListener('pointerdown', handlePointerDown)
+    window.addEventListener('keydown', handleKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown)
+      window.removeEventListener('keydown', handleKeyDown)
+    }
+  }, [scopeMenuOpen])
+
+  const scopeEmpty = Array.isArray(draftScope) && draftScope.length === 0
+  const scopeDirty = useMemo(() => {
+    if (savedScope === null && draftScope === null) return false
+    if (savedScope === null || draftScope === null) return true
+    const a = [...new Set(savedScope)].sort()
+    const b = [...new Set(draftScope)].sort()
+    return a.length !== b.length || a.some((val, idx) => val !== b[idx])
+  }, [savedScope, draftScope])
+
+  const scopeSummaryText = useMemo(() => {
+    if (draftScope === null) {
+      return `All sources (${scopeSources.length || 1})`
+    }
+    if (draftScope.length === 0) return '0 sources selected'
+    if (draftScope.length === 1) {
+      const match = scopeSources.find((s) => s.id === draftScope[0])
+      return match?.label || draftScope[0]
+    }
+    return `${draftScope.length} of ${Math.max(scopeSources.length, draftScope.length)} sources selected`
+  }, [draftScope, scopeSources])
+
+  function toggleScopeSource(sourceId: string) {
+    setDraftScope((prev) => {
+      if (prev === null) {
+        return [sourceId]
+      }
+      if (prev.includes(sourceId)) {
+        return prev.filter((id) => id !== sourceId)
+      }
+      return [...prev, sourceId]
+    })
+  }
+
+  async function handleSaveTelemetryScope() {
+    if (scopeSaving || scopeEmpty) return
+    setScopeSaving(true)
+    try {
+      const res = await updateTelemetryScope(draftScope)
+      setSavedScope(res.scope)
+      setDraftScope(res.scope)
+      setScopeSources(res.sources)
+      onDataChanged()
+      toast.success(
+        'Telemetry scope updated',
+        res.scope === null
+          ? 'Dashboard, Recent Events, and Threat Response now include all telemetry sources.'
+          : `Scoped telemetry to ${res.scope.length} selected source${res.scope.length === 1 ? '' : 's'}.`,
+      )
+    } catch (err) {
+      toast.error('Could not save telemetry scope', err instanceof Error ? err.message : 'Update failed.')
+    } finally {
+      setScopeSaving(false)
+    }
+  }
 
   function toggleClearCategory(cat: DataCategory) {
     setFocusedClearCategory(cat)
@@ -709,6 +820,178 @@ export default function PreferencesPage({
           )
         })}
       </div>
+
+      {/* ================================================================
+          SECTION 0: TELEMETRY SOURCE SCOPE
+         ================================================================ */}
+      {activeSection === 'telemetry-scope' && (
+      <section className="pref-section-block" aria-labelledby="pref-scope-heading">
+        <div className="pref-section-banner">
+          <div>
+            <span className="pref-section-kicker">Dashboard &amp; Response Scope</span>
+            <h2 id="pref-scope-heading">Telemetry Data Scope</h2>
+            <p>
+              Control which sources feed Dashboard charts, Recent Events, and Threat Response. Select All sources, only Query Scan, specific monitored logs, or any custom combination.
+            </p>
+          </div>
+          <SlidersHorizontal size={18} aria-hidden="true" />
+        </div>
+
+        <div className="panel extra-panel pref-scope-panel">
+          <div className="pref-scope-toolbar">
+            <div className="pref-scope-select-wrap" ref={scopeMenuRootRef}>
+              <span className="pref-scope-label">Quick multi-select</span>
+              <div className="pref-scope-select-controls">
+                <div className="pref-scope-dropdown">
+                  <button
+                    type="button"
+                    className="recipient-select-trigger pref-scope-trigger"
+                    aria-haspopup="menu"
+                    aria-expanded={scopeMenuOpen}
+                    data-empty={scopeEmpty}
+                    disabled={scopeLoading || scopeSaving}
+                    onClick={() => setScopeMenuOpen((prev) => !prev)}
+                  >
+                    <SlidersHorizontal size={13} aria-hidden="true" />
+                    <span>{scopeLoading && !scopeSources.length ? 'Loading sources…' : scopeSummaryText}</span>
+                    <ChevronDown size={13} aria-hidden="true" />
+                  </button>
+                  {scopeMenuOpen && (
+                    <div className="choice-list pref-scope-menu" role="menu" aria-label="Telemetry sources multi-select">
+                      <button
+                        type="button"
+                        role="menuitemcheckbox"
+                        aria-checked={draftScope === null}
+                        className="recipient-multi-item recipient-multi-all"
+                        data-selected={draftScope === null}
+                        onClick={() => setDraftScope(null)}
+                      >
+                        <span className="export-check" aria-hidden="true">
+                          {draftScope === null && <Check size={11} strokeWidth={2.8} />}
+                        </span>
+                        <span className="recipient-multi-copy">
+                          <strong>All sources</strong>
+                          <small>Include Query Scan &amp; every current or future log</small>
+                        </span>
+                      </button>
+                      <div className="recipient-multi-divider" role="separator" />
+                      {scopeSources.map((src) => {
+                        const checked = draftScope === null || draftScope.includes(src.id)
+                        return (
+                          <button
+                            type="button"
+                            key={src.id}
+                            role="menuitemcheckbox"
+                            aria-checked={checked}
+                            className="recipient-multi-item"
+                            data-selected={checked}
+                            onClick={() => toggleScopeSource(src.id)}
+                          >
+                            <span className="export-check" aria-hidden="true">
+                              {checked && <Check size={11} strokeWidth={2.8} />}
+                            </span>
+                            <span className="recipient-multi-copy">
+                              <strong>{src.label}</strong>
+                              {src.sublabel && <small className="mono">{src.sublabel}</small>}
+                            </span>
+                          </button>
+                        )
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  className="secondary-button"
+                  disabled={scopeLoading || scopeSaving}
+                  onClick={() => void refreshScopeSources()}
+                >
+                  {scopeLoading ? <Loader2 size={14} className="spin-icon" aria-hidden="true" /> : <RefreshCw size={14} aria-hidden="true" />}
+                  Refresh
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            role="switch"
+            aria-checked={draftScope === null}
+            className="export-mode-row pref-scope-all-row"
+            data-active={draftScope === null}
+            disabled={scopeLoading || scopeSaving}
+            onClick={() => setDraftScope((prev) => (prev === null ? (scopeSources[0] ? [scopeSources[0].id] : []) : null))}
+          >
+            <span className="export-mode-icon">
+              <Database size={16} aria-hidden="true" />
+            </span>
+            <span className="export-mode-text">
+              <strong>All Telemetry Sources</strong>
+              <small>Include events from Query Scan and every discovered or historical server log file.</small>
+            </span>
+            <span className="export-switch-track" aria-hidden="true">
+              <span className="export-switch-thumb" />
+            </span>
+          </button>
+
+          <div className="pref-scope-list" role="group" aria-label="Selectable telemetry sources">
+            {scopeSources.map((src) => {
+              const checked = draftScope === null || draftScope.includes(src.id)
+              return (
+                <button
+                  type="button"
+                  key={src.id}
+                  className="pref-scope-card"
+                  aria-pressed={checked}
+                  data-selected={checked}
+                  data-all-mode={draftScope === null}
+                  disabled={scopeLoading || scopeSaving}
+                  onClick={() => toggleScopeSource(src.id)}
+                >
+                  <span className="export-check" aria-hidden="true">
+                    {checked && <Check size={12} strokeWidth={2.8} />}
+                  </span>
+                  <span className="pref-scope-icon" aria-hidden="true">
+                    {src.kind === 'query_scan' ? <ScanLine size={15} /> : <Server size={15} />}
+                  </span>
+                  <span className="pref-scope-copy">
+                    <strong>{src.label}</strong>
+                    {src.sublabel && <small className="mono">{src.sublabel}</small>}
+                  </span>
+                  <span className="pref-scope-count tabular-nums">
+                    {thousands(src.count)} {src.count === 1 ? 'event' : 'events'}
+                  </span>
+                </button>
+              )
+            })}
+          </div>
+
+          {scopeEmpty && (
+            <p className="form-error" role="alert">
+              Select at least one telemetry source or enable All Telemetry Sources before saving.
+            </p>
+          )}
+
+          <div className="pref-clear-foot">
+            <span className="lab-note">
+              {draftScope === null
+                ? 'Active mode: all Query Scan and server log events are visible across Dashboard, Recent Events, and Threat Response.'
+                : `Active mode: restricted to ${draftScope.length} selected source${draftScope.length === 1 ? '' : 's'}.`}
+            </span>
+            <button
+              type="button"
+              className="primary-button"
+              disabled={scopeLoading || scopeSaving || !scopeDirty || scopeEmpty}
+              onClick={() => void handleSaveTelemetryScope()}
+            >
+              {scopeSaving ? <Loader2 size={14} className="spin-icon" aria-hidden="true" /> : <CheckCircle2 size={14} aria-hidden="true" />}
+              {scopeSaving ? 'Saving scope…' : 'Save telemetry scope'}
+            </button>
+          </div>
+        </div>
+      </section>
+      )}
 
       {/* ================================================================
           SECTION 1: MANUAL BACKUP & RESTORE

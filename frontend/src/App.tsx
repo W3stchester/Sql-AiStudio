@@ -2,9 +2,9 @@ import { lazy, Suspense, useEffect, useRef, useState, type CSSProperties, type F
 import {
   Activity, Archive, Bell, CalendarClock, ChevronDown, ChevronRight, CircleAlert, CircleCheck, Cpu, Download, ExternalLink, FileSpreadsheet,
   Gauge, Globe2, LayoutDashboard, Loader2, Lock, LogOut, Menu, Plug, Radio, RefreshCw,
-  ScanLine, Server, Settings2, Shield, ShieldAlert, ShieldCheck, Trash2, Users,
+  ScanLine, Server, Settings2, Shield, ShieldAlert, ShieldCheck, SlidersHorizontal, Trash2, Users,
 } from 'lucide-react'
-import { getAlertDelivery, getEvents, getHealth, getStats, postScan } from './lib/api'
+import { deleteEvent, getAlertDelivery, getEvents, getHealth, getStats, postScan } from './lib/api'
 import { fetchAuthStatus, logoutAuth, type AuthUser } from './lib/auth'
 import {
   fetchLogoutActivitySnapshot,
@@ -90,7 +90,7 @@ const pages = {
     path: '/preferences/',
     label: 'Preferences',
     title: 'Preferences',
-    subtitle: 'Manage manual backup & restore, automated backup schedules, and selective data cleanup.',
+    subtitle: 'Manage telemetry scope, manual backup & restore, automated backup schedules, and selective data cleanup.',
     icon: Settings2,
   },
   'batch-scan': {
@@ -103,6 +103,7 @@ const pages = {
 }
 type Page = keyof typeof pages
 const PREF_SUBMENU_ITEMS: Array<{ id: PreferencesSection; label: string; icon: typeof Archive }> = [
+  { id: 'telemetry-scope', label: 'Telemetry Scope', icon: SlidersHorizontal },
   { id: 'manual-backup', label: 'Manual Backup', icon: Archive },
   { id: 'scheduled-backup', label: 'Scheduled Backup', icon: CalendarClock },
   { id: 'clear-history', label: 'Clear History', icon: Trash2 },
@@ -113,7 +114,7 @@ function parsePrefSectionFromLocation(): PreferencesSection {
   if (clean === '/backups') return 'scheduled-backup'
   const params = new URLSearchParams(window.location.search)
   const raw = params.get('section') || window.location.hash.replace(/^#/, '')
-  if (raw === 'scheduled-backup' || raw === 'clear-history' || raw === 'manual-backup') return raw
+  if (raw === 'telemetry-scope' || raw === 'scheduled-backup' || raw === 'clear-history' || raw === 'manual-backup') return raw
   return 'manual-backup'
 }
 
@@ -179,6 +180,8 @@ export default function App() {
   const [scanVersion, setScanVersion] = useState(0)
   const [modal, setModal] = useState<Modal>(null)
   const [selected, setSelected] = useState<ScanEvent | null>(null)
+  const [confirmDeleteEventId, setConfirmDeleteEventId] = useState<number | null>(null)
+  const [deletingEventId, setDeletingEventId] = useState<number | null>(null)
   const [query, setQuery] = useState('')
   const [result, setResult] = useState<ScanEvent | null>(null)
   const [busy, setBusy] = useState(false)
@@ -411,6 +414,7 @@ export default function App() {
       setQuery('')
       setResult(null)
     }
+    setConfirmDeleteEventId(null)
     setModal(null)
   }
 
@@ -419,8 +423,31 @@ export default function App() {
       setQuery('')
       setResult(null)
     }
+    setConfirmDeleteEventId(null)
     setModal(kind)
     setMenuOpen(false)
+  }
+
+  async function handleDeleteSelectedEvent() {
+    if (!selected || selected.source === 'sample' || !isSuperadmin) return
+    const numericId = typeof selected.id === 'number' ? selected.id : Number(selected.id)
+    if (!Number.isInteger(numericId) || numericId < 1 || deletingEventId !== null) return
+    setDeletingEventId(numericId)
+    try {
+      await deleteEvent(numericId)
+      setConfirmDeleteEventId(null)
+      setModal(null)
+      setSelected(null)
+      stats.refresh()
+      events.refresh()
+      health.refresh()
+      setRefreshKey((value) => value + 1)
+      toast.success('Event deleted', 'Removed the event record from telemetry history.')
+    } catch (err) {
+      toast.error('Delete failed', err instanceof Error ? err.message : 'Could not delete event.')
+    } finally {
+      setDeletingEventId(null)
+    }
   }
 
   async function requestLogout() {
@@ -1081,7 +1108,7 @@ export default function App() {
       )}
 
       {modal === 'event' && selected && (
-        <Dialog title="Event details" className="event-details" close={() => setModal(null)}>
+        <Dialog title="Event details" className="event-details" close={closeModal}>
           <div className="dialog-body">
             <div className="event-summary">
               <Verdict event={selected} />
@@ -1107,6 +1134,47 @@ export default function App() {
               {selected.domain && <div><dt>Domain / Site</dt><dd className="mono">{selected.domain}</dd></div>}
               {selected.log_path && <div className="details-span-2"><dt>Log file path</dt><dd className="mono">{selected.log_path}</dd></div>}
             </dl>
+
+            <div className="dialog-actions event-details-actions">
+              {isSuperadmin && selected.source !== 'sample' && Number.isInteger(Number(selected.id)) && Number(selected.id) >= 1 && (
+                confirmDeleteEventId === Number(selected.id) ? (
+                  <div className="event-delete-confirm">
+                    <span>Delete this event permanently?</span>
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      disabled={deletingEventId === Number(selected.id)}
+                      onClick={() => setConfirmDeleteEventId(null)}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      className="danger-button"
+                      disabled={deletingEventId === Number(selected.id)}
+                      onClick={() => void handleDeleteSelectedEvent()}
+                    >
+                      {deletingEventId === Number(selected.id) ? (
+                        <Loader2 size={14} className="spin-icon" aria-hidden="true" />
+                      ) : (
+                        <Trash2 size={14} aria-hidden="true" />
+                      )}
+                      {deletingEventId === Number(selected.id) ? 'Deleting…' : 'Confirm delete'}
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className="danger-button"
+                    onClick={() => setConfirmDeleteEventId(Number(selected.id))}
+                  >
+                    <Trash2 size={14} aria-hidden="true" />
+                    Delete event
+                  </button>
+                )
+              )}
+              <button type="button" className="secondary-button" onClick={closeModal}>Close</button>
+            </div>
           </div>
         </Dialog>
       )}

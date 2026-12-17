@@ -88,8 +88,10 @@ import {
 import { defaultScheduler, TaskPriority } from './priorityScheduler.ts'
 import {
   eventTimestamp,
+  getEventSourceKey,
   MemoryStore,
   type StoredEvent,
+  type TelemetrySourceOption,
 } from './store.ts'
 import { streamCsvFile, TrainingJobManager } from './trainingJobs.ts'
 
@@ -97,6 +99,7 @@ const VERSION = '2.0.0'
 const DEFAULT_UA = 'SQL-Sniffer-Client'
 const MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024 // 2 GiB streaming ceiling
 const CUSTOM_LOG_SOURCES_KEY = 'custom_log_sources'
+const TELEMETRY_SCOPE_KEY = 'telemetry_source_scope'
 
 export interface AppOptions {
   baseDir?: string
@@ -203,6 +206,13 @@ export function createApiApp(options: AppOptions = {}): { app: Express; store: M
   const auth = new AuthManager(authPath, store.createSessionStore())
   const rateLimiter = new SlidingWindowRateLimiter()
   const app = express()
+
+  const getTelemetryScope = (): string[] | null => {
+    const raw = store.getSetting<unknown>(TELEMETRY_SCOPE_KEY, null)
+    if (!Array.isArray(raw)) return null
+    const cleaned = [...new Set(raw.filter((v): v is string => typeof v === 'string' && v.trim().length > 0).map((v) => v.trim()))]
+    return cleaned.length > 0 ? cleaned : null
+  }
 
   const trustProxyEnabled = process.env.TRUST_PROXY === '1' || process.env.TRUST_PROXY === 'true'
   app.disable('x-powered-by')
@@ -1125,6 +1135,38 @@ export function createApiApp(options: AppOptions = {}): { app: Express; store: M
       return
     }
 
+    let requestedSources: string[] | undefined
+    if (req.query.source !== undefined) {
+      const rawList = Array.isArray(req.query.source) ? req.query.source : [req.query.source]
+      const parsedSources: string[] = []
+      for (const item of rawList) {
+        if (typeof item !== 'string') {
+          res.status(400).json({ error: 'Query parameter "source" must be a string.' })
+          return
+        }
+        const clean = item.trim()
+        if (!clean || clean === 'all') continue
+        if (clean.length > 512 || /[\x00-\x1f\x7f]/.test(clean)) {
+          res.status(400).json({ error: 'Query parameter "source" contains an invalid identifier.' })
+          return
+        }
+        if (!parsedSources.includes(clean)) parsedSources.push(clean)
+      }
+      if (parsedSources.length > 100) {
+        res.status(400).json({ error: 'Too many source filters requested (max 100).' })
+        return
+      }
+      if (parsedSources.length > 0) requestedSources = parsedSources
+    }
+
+    const configuredScope = getTelemetryScope()
+    const effectiveSources =
+      configuredScope === null
+        ? requestedSources
+        : requestedSources
+          ? requestedSources.filter((src) => configuredScope.includes(src))
+          : configuredScope
+
     const page = store.eventPage(limit, offset, {
       verdict: verdict && verdict.toLowerCase() !== 'all' ? verdict : undefined,
       attack_type: attackType,
@@ -1133,12 +1175,26 @@ export function createApiApp(options: AppOptions = {}): { app: Express; store: M
       until,
       alerted: alerted && alerted.toLowerCase() !== 'all' ? alerted : undefined,
       before_id: beforeId,
+      sources: effectiveSources,
     })
     res.json(page)
   })
 
+  app.delete('/api/events/:id', requireAdmin, (req: Request, res: Response) => {
+    const id = parseStrictIntParam(req.params.id)
+    if (id === null || id < 1) {
+      res.status(400).json({ error: 'Event ID must be a positive integer.' })
+      return
+    }
+    if (!store.deleteEventById(id)) {
+      res.status(404).json({ error: 'Event not found.' })
+      return
+    }
+    res.json({ deleted: true, id })
+  })
+
   app.get('/api/stats', requireAuth, (_req: Request, res: Response) => {
-    const data: Record<string, unknown> = store.getStats()
+    const data: Record<string, unknown> = store.getStats(new Date(), getTelemetryScope())
     const metrics = loadMetricsJson(baseDir)
     if (metrics) {
       const headline = (metrics.headline && typeof metrics.headline === 'object' ? metrics.headline : {}) as Record<string, unknown>
@@ -1684,6 +1740,86 @@ export function createApiApp(options: AppOptions = {}): { app: Express; store: M
     res.json({ status: 'stopped' })
   })
 
+  const listTelemetrySources = (rescan = false): TelemetrySourceOption[] => {
+    const discovered = rescan ? refreshDiscovery() : discoveryCache
+    const allEvents = store.allEvents()
+    const counts = new Map<string, number>()
+    const seenMeta = new Map<string, { label: string; sublabel?: string }>()
+    for (const ev of allEvents) {
+      const key = getEventSourceKey(ev)
+      counts.set(key, (counts.get(key) ?? 0) + 1)
+      if (!seenMeta.has(key) && key !== 'query_scan') {
+        const path = ev.log_path?.trim() || (key.startsWith('log:') ? key.slice(4) : undefined)
+        const label = ev.log_source?.trim() || (path ? basename(path) : key.replace(/^log_name:/, ''))
+        seenMeta.set(key, { label, ...(path ? { sublabel: path } : {}) })
+      }
+    }
+
+    const result: TelemetrySourceOption[] = [
+      {
+        id: 'query_scan',
+        label: 'Query Scan',
+        sublabel: 'Manual & API query scans',
+        kind: 'query_scan',
+        count: counts.get('query_scan') ?? 0,
+      },
+    ]
+    const seenIds = new Set<string>(['query_scan'])
+
+    for (const src of discovered.sources) {
+      const id = `log:${src.path}`
+      if (seenIds.has(id)) continue
+      seenIds.add(id)
+      result.push({
+        id,
+        label: src.label,
+        sublabel: src.path,
+        kind: 'log',
+        count: counts.get(id) ?? 0,
+      })
+    }
+
+    const historical: TelemetrySourceOption[] = []
+    for (const [id, meta] of seenMeta.entries()) {
+      if (seenIds.has(id)) continue
+      seenIds.add(id)
+      historical.push({
+        id,
+        label: meta.label,
+        ...(meta.sublabel ? { sublabel: meta.sublabel } : {}),
+        kind: 'log',
+        count: counts.get(id) ?? 0,
+      })
+    }
+    const savedScope = getTelemetryScope() ?? []
+    for (const id of savedScope) {
+      if (seenIds.has(id)) continue
+      seenIds.add(id)
+      const path = id.startsWith('log:') ? id.slice(4) : undefined
+      historical.push({
+        id,
+        label: path ? basename(path) : id.replace(/^log_name:/, ''),
+        ...(path ? { sublabel: path } : {}),
+        kind: 'log',
+        count: counts.get(id) ?? 0,
+      })
+    }
+    historical.sort((a, b) => a.label.localeCompare(b.label))
+    return [...result, ...historical]
+  }
+
+  app.get('/api/telemetry-sources', requireAuth, (_req: Request, res: Response) => {
+    res.set('Cache-Control', 'no-store')
+    const scope = getTelemetryScope()
+    const sources = listTelemetrySources(false)
+    const scopedSources = scope === null ? sources : sources.filter((item) => scope.includes(item.id))
+    res.json({
+      scope,
+      sources,
+      scoped_sources: scopedSources,
+    })
+  })
+
   // ---- Preferences API (Manual Backup, Conflict-Aware Restore & Selective Clear) ----
   const backupUpload = multer({
     storage: multer.memoryStorage(),
@@ -1710,6 +1846,59 @@ export function createApiApp(options: AppOptions = {}): { app: Express; store: M
     },
     requireAdmin,
   )
+
+  app.get('/api/preferences/telemetry-scope', (_req: Request, res: Response) => {
+    res.json({
+      scope: getTelemetryScope(),
+      sources: listTelemetrySources(true),
+    })
+  })
+
+  app.put('/api/preferences/telemetry-scope', express.json({ limit: '32kb' }), (req: Request, res: Response) => {
+    try {
+      if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+        res.status(400).json({ error: 'Invalid telemetry scope payload.' })
+        return
+      }
+      const rawScope = (req.body as Record<string, unknown>).scope
+      let nextScope: string[] | null = null
+      if (rawScope !== null && rawScope !== undefined) {
+        if (!Array.isArray(rawScope)) {
+          res.status(400).json({ error: 'Telemetry scope must be an array of source IDs or null.' })
+          return
+        }
+        const cleaned: string[] = []
+        for (const item of rawScope) {
+          if (typeof item !== 'string') {
+            res.status(400).json({ error: 'Each telemetry source identifier must be a string.' })
+            return
+          }
+          const trimmed = item.trim()
+          if (!trimmed || trimmed.length > 512 || /[\x00-\x1f\x7f]/.test(trimmed)) {
+            res.status(400).json({ error: 'Invalid telemetry source identifier.' })
+            return
+          }
+          if (!cleaned.includes(trimmed)) cleaned.push(trimmed)
+        }
+        if (cleaned.length === 0) {
+          res.status(400).json({ error: 'Select at least one telemetry source or choose All sources.' })
+          return
+        }
+        if (cleaned.length > 100) {
+          res.status(400).json({ error: 'You can select up to 100 telemetry sources.' })
+          return
+        }
+        nextScope = cleaned
+      }
+      store.setSetting(TELEMETRY_SCOPE_KEY, nextScope)
+      res.json({
+        scope: getTelemetryScope(),
+        sources: listTelemetrySources(false),
+      })
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Could not save telemetry scope.' })
+    }
+  })
 
   app.post('/api/preferences/clear/preview', express.json({ limit: '64kb' }), (req: Request, res: Response) => {
     try {

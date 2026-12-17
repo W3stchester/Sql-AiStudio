@@ -3,6 +3,7 @@ import { useEffect, useRef, useState, type CSSProperties } from 'react'
 import type { ByType, ScanEvent, StatsResponse } from '../types'
 import { absoluteTime, tehranClock, thousands } from '../lib/format'
 import { animateValue } from '../lib/motion'
+import { isHalfHourSeries } from '../lib/trendUtils'
 import { PostureGaugeSkeleton, TableSkeleton } from './Skeleton'
 
 type Snapshot = Omit<StatsResponse, 'model'>
@@ -31,9 +32,10 @@ function postureOf(snapshot: Snapshot): Posture {
   const rate = Math.min(100, Math.max(0, totals.attack_rate))
   const alertPenalty = Math.min(24, totals.alerts * 1.2)
   const series = snapshot.timeseries
-  const recent = series.slice(-6).reduce((sum, bucket) => sum + bucket.attacks, 0)
-  const older = series.slice(0, -6)
-  const baseline = older.length ? (older.reduce((sum, bucket) => sum + bucket.attacks, 0) / older.length) * 6 : recent
+  const recentWindow = isHalfHourSeries(series) ? 12 : 6
+  const recent = series.slice(-recentWindow).reduce((sum, bucket) => sum + bucket.attacks, 0)
+  const older = series.slice(0, -recentWindow)
+  const baseline = older.length ? (older.reduce((sum, bucket) => sum + bucket.attacks, 0) / older.length) * recentWindow : recent
   const surge = baseline > 0 ? Math.min(18, Math.max(0, ((recent - baseline) / Math.max(1, baseline)) * 18)) : 0
   const score = Math.round(Math.min(99, Math.max(6, 100 - rate * 0.75 - alertPenalty - surge)))
   const zone = score >= 70 ? 'Secure' : score >= 45 ? 'Elevated' : 'Critical'

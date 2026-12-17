@@ -1,12 +1,15 @@
-import { useState, type KeyboardEvent } from 'react'
+import { Check } from 'lucide-react'
+import { useMemo, useState, type KeyboardEvent } from 'react'
 import { attackFamilies, emptyFilters, localDateTimeToIso, type EventFilters } from '../lib/eventFilters'
+import type { TelemetrySourceOption } from '../types'
 import ChoiceMenu from './ChoiceMenu'
 
-const tabs = ['Record type', 'Date & time', 'Alerts'] as const
+const tabs = ['Record type', 'Source', 'Date & time', 'Alerts'] as const
 
-export default function EventFilterDialog({ initialFilters, types, apply }: {
+export default function EventFilterDialog({ initialFilters, types, sources, apply }: {
   initialFilters: EventFilters
   types: string[]
+  sources: TelemetrySourceOption[]
   apply: (filters: EventFilters) => void
 }) {
   const [draft, setDraft] = useState(initialFilters)
@@ -15,6 +18,30 @@ export default function EventFilterDialog({ initialFilters, types, apply }: {
   const until = draft.until ? localDateTimeToIso(draft.until, true) : undefined
   const invalidRange = (Boolean(draft.from) && !from) || (Boolean(draft.until) && !until) || Boolean(from && until && from >= until)
   const families = [...new Set([...attackFamilies, ...types, ...draft.attackType ? [draft.attackType] : []])].sort()
+
+  const sourceOptions = useMemo(() => {
+    const map = new Map<string, TelemetrySourceOption>()
+    for (const s of sources) map.set(s.id, s)
+    for (const id of draft.sources) {
+      if (!map.has(id)) {
+        map.set(id, {
+          id,
+          label: id === 'query_scan' ? 'Query Scan' : id.replace(/^log:/, '').replace(/^log_name:/, ''),
+          kind: id === 'query_scan' ? 'query_scan' : 'log',
+          count: 0,
+        })
+      }
+    }
+    return Array.from(map.values())
+  }, [sources, draft.sources])
+
+  function toggleSource(id: string) {
+    setDraft((prev) => {
+      const exists = prev.sources.includes(id)
+      const next = exists ? prev.sources.filter((s) => s !== id) : [...prev.sources, id]
+      return { ...prev, sources: next }
+    })
+  }
 
   function moveTab(event: KeyboardEvent<HTMLButtonElement>) {
     let next = active
@@ -46,6 +73,56 @@ export default function EventFilterDialog({ initialFilters, types, apply }: {
         onChange={(attackType) => setDraft({ ...draft, attackType })} /></div>
     </section>
     <section className="filter-section" role="tabpanel" id="event-filter-panel-1" aria-labelledby="event-filter-tab-1" hidden={active !== 1}>
+      <div className="filter-source-head">
+        <span>Event origin</span>
+        <small>
+          {draft.sources.length === 0
+            ? 'All sources shown (select one or more to narrow)'
+            : `${draft.sources.length} source${draft.sources.length === 1 ? '' : 's'} selected`}
+        </small>
+      </div>
+      <div className="filter-source-list" role="group" aria-label="Filter by event source">
+        <button
+          type="button"
+          className="filter-source-item"
+          aria-pressed={draft.sources.length === 0}
+          data-selected={draft.sources.length === 0}
+          onClick={() => setDraft({ ...draft, sources: [] })}
+        >
+          <span className="export-check" aria-hidden="true">
+            {draft.sources.length === 0 && <Check size={11} strokeWidth={2.8} />}
+          </span>
+          <span className="filter-source-copy">
+            <strong>All sources</strong>
+            <small>Query Scan &amp; every monitored log source</small>
+          </span>
+        </button>
+
+        {sourceOptions.map((option) => {
+          const checked = draft.sources.includes(option.id)
+          return (
+            <button
+              type="button"
+              key={option.id}
+              className="filter-source-item"
+              aria-pressed={checked}
+              data-selected={checked}
+              onClick={() => toggleSource(option.id)}
+            >
+              <span className="export-check" aria-hidden="true">
+                {checked && <Check size={11} strokeWidth={2.8} />}
+              </span>
+              <span className="filter-source-copy">
+                <strong>{option.label}</strong>
+                {option.sublabel && <small className="mono">{option.sublabel}</small>}
+              </span>
+              <span className="filter-source-count tabular-nums">{option.count.toLocaleString()}</span>
+            </button>
+          )
+        })}
+      </div>
+    </section>
+    <section className="filter-section" role="tabpanel" id="event-filter-panel-2" aria-labelledby="event-filter-tab-2" hidden={active !== 2}>
       <div className="pref-date-pair">
         <label className="form-field">
           <span>From date &amp; time</span>
@@ -65,7 +142,7 @@ export default function EventFilterDialog({ initialFilters, types, apply }: {
         </label>
       </div>
     </section>
-    <section className="filter-section" role="tabpanel" id="event-filter-panel-2" aria-labelledby="event-filter-tab-2" hidden={active !== 2}>
+    <section className="filter-section" role="tabpanel" id="event-filter-panel-3" aria-labelledby="event-filter-tab-3" hidden={active !== 3}>
       <div className="field"><span>Alert status</span><ChoiceMenu label="Alert status" value={draft.alerted} options={[
         { value: 'all', label: 'Any status' }, { value: '1', label: 'Alert sent' }, { value: '0', label: 'No alert sent' },
       ]} onChange={(alerted) => setDraft({ ...draft, alerted })} /></div>

@@ -18,8 +18,8 @@ import {
   ShieldAlert,
   X,
 } from 'lucide-react'
-import { getEventPage } from '../lib/api'
-import { emptyFilters, eventQuery, matchingEvents } from '../lib/eventFilters'
+import { getEventPage, getTelemetrySources } from '../lib/api'
+import { emptyFilters, eventQuery, getEventSourceKey, matchingEvents } from '../lib/eventFilters'
 import { apiRequest } from '../lib/modelLab'
 import { adminHeaders } from '../lib/storage'
 import {
@@ -33,7 +33,7 @@ import { executeEventsExport, warmPdfExport } from '../lib/exportEvents'
 import { absoluteTime, tehranClock, thousands } from '../lib/format'
 import { usePolling } from '../lib/usePolling'
 import { toast } from '../lib/toastStore'
-import type { ScanEvent } from '../types'
+import type { ScanEvent, TelemetrySourceOption } from '../types'
 import Dialog from './Dialog'
 import EventFilterDialog from './EventFilterDialog'
 import RecipientMultiSelect from './RecipientMultiSelect'
@@ -175,6 +175,7 @@ export default function EventLog({
   })
   const [savingExportRecipients, setSavingExportRecipients] = useState<{ email?: boolean; telegram?: boolean }>({})
   const [exporting, setExporting] = useState(false)
+  const [serverSources, setServerSources] = useState<TelemetrySourceOption[]>([])
   const searchInput = useRef<HTMLInputElement>(null)
   const exportAbort = useRef<AbortController | null>(null)
   const query = useMemo(() => eventQuery(filters, debouncedSearch), [filters, debouncedSearch])
@@ -192,7 +193,11 @@ export default function EventLog({
   const pageCount = Math.max(1, Math.ceil(total / pageSize))
   const recentRows = server ? (viewAll ? recent.data : recentResponse)?.events ?? noEvents : local.slice(0, recentSize)
   const archiveRows = server ? archiveResponse?.events ?? noEvents : local.slice((page - 1) * pageSize, page * pageSize)
-  const hasFilter = Object.keys(query).some((field) => field !== 'search' && !!query[field as keyof typeof query])
+  const hasFilter = Object.keys(query).some((field) => {
+    if (field === 'search') return false
+    const value = query[field as keyof typeof query]
+    return Array.isArray(value) ? value.length > 0 : Boolean(value)
+  })
   const loading = waiting || searchPending || (server && !activeResponse && !activeError)
   const effectiveDeliveryModes = useMemo<ExportDeliveryModes>(
     () => ({
@@ -234,6 +239,50 @@ export default function EventLog({
     window.addEventListener('keydown', shortcut)
     return () => window.removeEventListener('keydown', shortcut)
   }, [searchOpen, modal, activeDialog])
+
+  useEffect(() => {
+    if (!server) return
+    const controller = new AbortController()
+    void getTelemetrySources(controller.signal)
+      .then((res) => {
+        if (!controller.signal.aborted) {
+          setServerSources(res.scoped_sources ?? res.sources ?? [])
+        }
+      })
+      .catch(() => undefined)
+    return () => controller.abort()
+  }, [server, refreshKey, modal])
+
+  const sourceOptions = useMemo<TelemetrySourceOption[]>(() => {
+    if (server) return serverSources
+    const counts = new Map<string, number>()
+    const meta = new Map<string, { label: string; sublabel?: string; kind: 'query_scan' | 'log' }>()
+    for (const ev of records) {
+      const key = getEventSourceKey(ev)
+      counts.set(key, (counts.get(key) ?? 0) + 1)
+      if (!meta.has(key)) {
+        if (key === 'query_scan') {
+          meta.set(key, { label: 'Query Scan', sublabel: 'Manual & API query scans', kind: 'query_scan' })
+        } else {
+          meta.set(key, {
+            label: ev.log_source?.trim() || 'Log Monitor',
+            sublabel: ev.log_path?.trim() || undefined,
+            kind: 'log',
+          })
+        }
+      }
+    }
+    if (!meta.has('query_scan')) {
+      meta.set('query_scan', { label: 'Query Scan', sublabel: 'Manual & API query scans', kind: 'query_scan' })
+    }
+    return Array.from(meta.entries()).map(([id, info]) => ({
+      id,
+      label: info.label,
+      ...(info.sublabel ? { sublabel: info.sublabel } : {}),
+      kind: info.kind,
+      count: counts.get(id) ?? 0,
+    }))
+  }, [server, serverSources, records])
 
   useEffect(() => {
     if (modal !== 'export') return
@@ -553,6 +602,7 @@ export default function EventLog({
           <EventFilterDialog
             initialFilters={filters}
             types={types}
+            sources={sourceOptions}
             apply={(value) => {
               setFilters(value)
               setPage(1)

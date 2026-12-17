@@ -1,12 +1,18 @@
 import type { ScanEvent, StatsResponse, TimeseriesBucket } from '../types'
 
-const now = new Date()
-now.setUTCMinutes(0, 0, 0)
-const suspicious = [13, 14, 20, 20, 15, 15, 22, 22, 16, 17, 28, 28, 28, 17, 18, 18, 8, 8, 8, 14, 14, 14, 18, 18, 18]
-const normal = [35, 34, 29, 29, 34, 34, 34, 31, 31, 34, 37, 37, 35, 39, 41, 41, 41, 38, 31, 31, 36, 36, 37, 40, 40]
+const BUCKET_MS = 30 * 60 * 1000
+const endBucketMs = Math.floor(Date.now() / BUCKET_MS) * BUCKET_MS
+const suspicious = [
+  6, 7, 7, 7, 10, 10, 10, 10, 7, 8, 8, 7, 11, 11, 11, 11, 8, 8, 9, 8, 14, 14, 14, 14,
+  14, 14, 9, 8, 9, 9, 9, 9, 4, 4, 4, 4, 4, 4, 7, 7, 7, 7, 7, 7, 9, 9, 9, 9, 9,
+]
+const normal = [
+  17, 18, 17, 17, 14, 15, 14, 15, 17, 17, 17, 17, 17, 17, 15, 16, 15, 16, 17, 17, 18, 19, 18, 19,
+  17, 18, 19, 20, 20, 21, 20, 21, 20, 21, 19, 19, 15, 16, 15, 16, 18, 18, 18, 18, 19, 18, 20, 20, 20,
+]
 
 const timeseries: TimeseriesBucket[] = suspicious.map((attacks, index) => {
-  const date = new Date(now.getTime() - (24 - index) * 3600000)
+  const date = new Date(endBucketMs - (suspicious.length - 1 - index) * BUCKET_MS)
   return { bucket: date.toISOString(), hour: date.toISOString().slice(11, 16), attacks, normal: normal[index] }
 })
 
