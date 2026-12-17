@@ -3,7 +3,7 @@ import { lookup as dnsLookup } from 'node:dns/promises'
 import { isIP } from 'node:net'
 import nodemailer from 'nodemailer'
 import { isPrivateOrLocal } from './geoip.ts'
-import type { MemoryStore, StoredEvent } from './store.ts'
+import { getEventSourceKey, type MemoryStore, type StoredEvent } from './store.ts'
 import {
   EMAIL_BRAND_ICON_CID,
   EMAIL_BRAND_ICON_FILENAME,
@@ -32,6 +32,8 @@ export interface EmailChannelConfig {
   enabled: boolean
   alert_enabled?: boolean
   alert_recipients?: string[] | null
+  alert_min_risk?: number
+  alert_sources?: string[] | null
   host: string
   port: number
   tls: 'starttls' | 'tls'
@@ -46,6 +48,8 @@ export interface TelegramChannelConfig {
   enabled: boolean
   alert_enabled?: boolean
   alert_recipients?: string[] | null
+  alert_min_risk?: number
+  alert_sources?: string[] | null
   token: string
   chat_id: string
   chat_ids?: string[]
@@ -168,12 +172,49 @@ export function getAlertMinRisk(cfg: Pick<NotificationChannels, 'alert_min_risk'
   return Math.max(0, Math.min(100, Math.round(n)))
 }
 
+export function getChannelAlertMinRisk(
+  channelCfg: Pick<EmailChannelConfig | TelegramChannelConfig, 'alert_min_risk'>,
+  globalCfg?: Pick<NotificationChannels, 'alert_min_risk'>,
+): number {
+  if (typeof channelCfg.alert_min_risk === 'number' && Number.isFinite(channelCfg.alert_min_risk)) {
+    return Math.max(0, Math.min(100, Math.round(channelCfg.alert_min_risk)))
+  }
+  return globalCfg ? getAlertMinRisk(globalCfg) : DEFAULT_ALERT_MIN_RISK
+}
+
 export function validateAlertMinRisk(raw: unknown): number {
   const n = typeof raw === 'number' ? raw : typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN
   if (!Number.isFinite(n) || n < 0 || n > 100) {
     throw new Error('Alert risk threshold must be a number between 0 and 100.')
   }
   return Math.round(n)
+}
+
+export function validateAlertSources(raw: unknown): string[] | null {
+  if (raw === null || raw === undefined) return null
+  if (!Array.isArray(raw)) {
+    throw new Error('Alert sources must be an array of source IDs or null for All sources.')
+  }
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const item of raw) {
+    if (typeof item !== 'string') {
+      throw new Error('Alert source entries must be strings.')
+    }
+    const clean = item.trim()
+    if (!clean || clean === 'all') continue
+    if (clean.length > 512 || /[\x00-\x1f\x7f]/.test(clean)) {
+      throw new Error('Alert source list contains an invalid identifier.')
+    }
+    if (!seen.has(clean)) {
+      seen.add(clean)
+      out.push(clean)
+    }
+  }
+  if (out.length > 100) {
+    throw new Error('Too many alert sources selected (max 100).')
+  }
+  return out
 }
 
 const MAX_RECIPIENTS = 25
@@ -274,6 +315,8 @@ export function defaultChannels(): NotificationChannels {
       enabled: false,
       alert_enabled: true,
       alert_recipients: null,
+      alert_min_risk: DEFAULT_ALERT_MIN_RISK,
+      alert_sources: null,
       host: 'smtp.gmail.com',
       port: 587,
       tls: 'starttls',
@@ -287,6 +330,8 @@ export function defaultChannels(): NotificationChannels {
       enabled: false,
       alert_enabled: true,
       alert_recipients: null,
+      alert_min_risk: DEFAULT_ALERT_MIN_RISK,
+      alert_sources: null,
       token: '',
       chat_id: '',
       chat_ids: [],
@@ -471,6 +516,8 @@ export function validateChannelUpdate(
       enabled: data.enabled,
       alert_enabled: alertEnabled,
       alert_recipients: nextAlertRecipients,
+      ...(typeof prev.alert_min_risk === 'number' ? { alert_min_risk: prev.alert_min_risk } : {}),
+      alert_sources: Array.isArray(prev.alert_sources) ? [...prev.alert_sources] : null,
       host,
       port,
       tls,
@@ -562,6 +609,8 @@ export function validateChannelUpdate(
     enabled: data.enabled,
     alert_enabled: alertEnabled,
     alert_recipients: nextAlertRecipients,
+    ...(typeof prev.alert_min_risk === 'number' ? { alert_min_risk: prev.alert_min_risk } : {}),
+    alert_sources: Array.isArray(prev.alert_sources) ? [...prev.alert_sources] : null,
     chat_id: chatIds[0] ?? '',
     chat_ids: chatIds,
     recipients: telegramRecipients,
@@ -592,6 +641,7 @@ export function validateAlertToggle(
   alertEnabled: unknown,
   saved: EmailChannelConfig | TelegramChannelConfig,
   alertRecipients?: unknown,
+  extra?: { alertMinRisk?: unknown; alertSources?: unknown },
 ): EmailChannelConfig | TelegramChannelConfig {
   const nextEnabled = alertEnabled === undefined ? saved.alert_enabled !== false : alertEnabled
   if (typeof nextEnabled !== 'boolean') {
@@ -604,6 +654,17 @@ export function validateAlertToggle(
         : 'Enable the Telegram connection first before turning on Telegram notifications.',
     )
   }
+  const hasRuleMutation =
+    alertRecipients !== undefined ||
+    extra?.alertMinRisk !== undefined ||
+    extra?.alertSources !== undefined
+  if (hasRuleMutation && !saved.enabled) {
+    throw new Error(
+      channel === 'email'
+        ? 'Enable the Email connection first before configuring Email notification rules.'
+        : 'Enable the Telegram connection first before configuring Telegram notification rules.',
+    )
+  }
   let nextRecipients = saved.alert_recipients ?? null
   if (alertRecipients !== undefined) {
     const validIds = channel === 'email'
@@ -611,7 +672,21 @@ export function validateAlertToggle(
       : getTelegramChatIds(saved as TelegramChannelConfig)
     nextRecipients = normalizeRecipientSelection(alertRecipients, validIds, channel === 'email')
   }
-  return { ...saved, alert_enabled: nextEnabled, alert_recipients: nextRecipients }
+  const nextMinRisk =
+    extra?.alertMinRisk !== undefined
+      ? validateAlertMinRisk(extra.alertMinRisk)
+      : saved.alert_min_risk
+  const nextSources =
+    extra?.alertSources !== undefined
+      ? validateAlertSources(extra.alertSources)
+      : (Array.isArray(saved.alert_sources) ? [...saved.alert_sources] : null)
+  return {
+    ...saved,
+    alert_enabled: nextEnabled,
+    alert_recipients: nextRecipients,
+    ...(typeof nextMinRisk === 'number' ? { alert_min_risk: nextMinRisk } : {}),
+    alert_sources: nextSources,
+  }
 }
 
 function registerInteractiveMessage(chatId: string, msg: RenderedTelegramMessage): string {
@@ -1530,11 +1605,8 @@ export function startEventAlertDispatch(
   options: { onAnySent?: () => void; sender?: ChannelSender } = {},
 ): AlertDeliveryJob | null {
   const configured = getNotificationChannels(store)
-  const minRisk = getAlertMinRisk(configured)
   const riskPct = Math.max(0, Math.min(100, Number(event.confidence || 0) * 100))
-  if (riskPct < minRisk) {
-    return null
-  }
+  const eventSourceKey = getEventSourceKey(event)
 
   const modelNames = getModelNamesFromStore(store)
   const emailRendered = formatAlertEmail(event, modelNames)
@@ -1558,6 +1630,9 @@ export function startEventAlertDispatch(
   for (const channel of ['email', 'telegram'] as const) {
     const settings = configured[channel]
     if (!isChannelAlertActive(settings)) continue
+    const minRisk = getChannelAlertMinRisk(settings, configured)
+    if (riskPct + 1e-9 < minRisk) continue
+    if (Array.isArray(settings.alert_sources) && !settings.alert_sources.includes(eventSourceKey)) continue
     const { scoped, count } = scopeChannelSettings(channel, settings, settings.alert_recipients)
     if (count === 0) continue
 

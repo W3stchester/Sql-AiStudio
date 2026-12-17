@@ -54,13 +54,13 @@ export function getEvents(
 export function getEventPage(query: EventQuery, limit: number, offset: number, signal?: AbortSignal, beforeId?: number) {
   const params = new URLSearchParams({ limit: String(limit), offset: String(offset) })
   for (const [key, value] of Object.entries(query)) {
-    if (!value) continue
+    if (value === undefined || value === null || value === '') continue
     if (key === 'sources' && Array.isArray(value)) {
       for (const src of value) {
         if (src) params.append('source', src)
       }
-    } else if (typeof value === 'string') {
-      params.set(key, value)
+    } else if (typeof value === 'string' || typeof value === 'number') {
+      params.set(key, String(value))
     }
   }
   if (beforeId !== undefined) params.set('before_id', String(beforeId))

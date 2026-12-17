@@ -747,3 +747,161 @@ test('defaultChannels starts with empty Email credentials (matching Telegram) ev
     else process.env.ALERTS_ENABLED = prevEnabled
   }
 })
+
+test('per-channel alert_min_risk and alert_sources route alerts independently to Email vs Telegram', async () => {
+  const { startEventAlertDispatch, validateAlertToggle, resetAlertTrackingForTests } = await import('./notifications.ts')
+  resetAlertTrackingForTests()
+
+  const store = new MemoryStore()
+  const disabledEmail = {
+    enabled: false,
+    alert_enabled: false,
+    host: 'smtp.example.com',
+    port: 587,
+    tls: 'starttls' as const,
+    username: 'u@example.com',
+    password: 'secret',
+    sender: 'u@example.com',
+    recipient: 'ops@example.com',
+    recipients: ['ops@example.com'],
+  }
+
+  // Disabled channel cannot configure notification rules or turn alerts on
+  assert.throws(
+    () => validateAlertToggle('email', undefined, disabledEmail, undefined, { alertMinRisk: 70 }),
+    /Enable the Email connection first/i,
+  )
+  assert.throws(
+    () => validateAlertToggle('email', true, disabledEmail),
+    /Enable the Email connection first/i,
+  )
+
+  const enabledEmail = validateAlertToggle(
+    'email',
+    true,
+    { ...disabledEmail, enabled: true },
+    ['ops@example.com'],
+    { alertMinRisk: 85, alertSources: ['query_scan'] },
+  )
+  const enabledTelegram = validateAlertToggle(
+    'telegram',
+    true,
+    {
+      enabled: true,
+      alert_enabled: false,
+      token: '123456:ABCDEF_valid_bot_token_123456',
+      chat_id: '987654321',
+      chat_ids: ['987654321'],
+      recipients: [{ chat_id: '987654321', name: 'SecOps' }],
+    },
+    ['987654321'],
+    { alertMinRisk: 55, alertSources: ['log:/var/log/nginx/access.log'] },
+  )
+
+  store.setSetting('notifications', {
+    alert_min_risk: 50,
+    email: enabledEmail,
+    telegram: enabledTelegram,
+  })
+
+  const dispatched: Array<{ channel: string; query: string }> = []
+  const sender: ChannelSender = async (ch, _cfg, _subject, text) => {
+    dispatched.push({ channel: ch, query: text })
+    return { ok: true }
+  }
+
+  // 1) Query Scan @ 70% risk: below Email's 85% and source doesn't match Telegram's nginx log -> neither fires
+  const lowScanJob = startEventAlertDispatch(
+    store,
+    {
+      ts: '2026-12-17T08:00:00Z',
+      query: "' OR 1=1 --",
+      prediction: 1,
+      confidence: 0.7,
+      verdict: 'Suspicious',
+      attack_type: 'Tautology / Auth Bypass',
+      source_ip: '203.0.113.1',
+      method: 'GET',
+      path: '/search',
+      user_agent: 'test',
+      country: null,
+      region: null,
+      city: null,
+      lat: null,
+      lon: null,
+      source: 'scanner',
+      log_source: 'Query Scan',
+      alerted: 0,
+      detector: 'default-logistic',
+      log_line: '',
+    },
+    { sender },
+  )
+  assert.equal(lowScanJob, null)
+
+  // 2) Query Scan @ 90% risk -> only Email fires (matches query_scan and >= 85%)
+  const highScanJob = startEventAlertDispatch(
+    store,
+    {
+      ts: '2026-12-17T08:01:00Z',
+      query: "' UNION SELECT 1,2--",
+      prediction: 1,
+      confidence: 0.9,
+      verdict: 'Suspicious',
+      attack_type: 'Union-based',
+      source_ip: '203.0.113.2',
+      method: 'GET',
+      path: '/search',
+      user_agent: 'test',
+      country: null,
+      region: null,
+      city: null,
+      lat: null,
+      lon: null,
+      source: 'scanner',
+      log_source: 'Query Scan',
+      alerted: 0,
+      detector: 'default-logistic',
+      log_line: '',
+    },
+    { sender },
+  )
+  assert.ok(highScanJob)
+  assert.deepEqual(highScanJob.channels.map((c) => c.channel), ['email'])
+
+  // 3) Nginx Access @ 60% risk -> only Telegram fires (matches nginx log and >= 55%)
+  const nginxJob = startEventAlertDispatch(
+    store,
+    {
+      ts: '2026-12-17T08:02:00Z',
+      query: "' AND SLEEP(5)--",
+      prediction: 1,
+      confidence: 0.6,
+      verdict: 'Suspicious',
+      attack_type: 'Time-based Blind',
+      source_ip: '203.0.113.3',
+      method: 'GET',
+      path: '/login',
+      user_agent: 'test',
+      country: null,
+      region: null,
+      city: null,
+      lat: null,
+      lon: null,
+      source: 'monitor',
+      log_source: 'Nginx Access',
+      log_path: '/var/log/nginx/access.log',
+      alerted: 0,
+      detector: 'default-logistic',
+      log_line: '',
+    },
+    { sender },
+  )
+  assert.ok(nginxJob)
+  assert.deepEqual(nginxJob.channels.map((c) => c.channel), ['telegram'])
+
+  await new Promise((r) => setTimeout(r, 25))
+  assert.equal(dispatched.filter((d) => d.channel === 'email').length, 1)
+  assert.equal(dispatched.filter((d) => d.channel === 'telegram').length, 1)
+})
+

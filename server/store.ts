@@ -81,6 +81,7 @@ export interface EventFilterParams {
   alerted?: string
   before_id?: number
   sources?: string[]
+  min_risk?: number
 }
 
 export interface TelemetrySourceOption {
@@ -636,9 +637,10 @@ export class MemoryStore {
       if (filters.verdict === 'Suspicious' || filters.verdict === 'Normal') {
         if (ev.verdict !== filters.verdict) continue
       }
-      if (filters.attack_type && filters.verdict !== 'Normal') {
+      if (filters.attack_type && filters.verdict === 'Suspicious') {
         if (ev.prediction !== 1 || ev.attack_type !== filters.attack_type) continue
       }
+      if (filters.min_risk !== undefined && ev.confidence * 100 + 1e-9 < filters.min_risk) continue
       if (search) {
         const haystacks = [
           ev.query,

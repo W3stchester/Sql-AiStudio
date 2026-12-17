@@ -403,6 +403,83 @@ describe('Telemetry source keys, 30-min chart buckets, individual delete, and Pr
       assert.equal(clearExecJson.cleared.events, 1)
       assert.equal(store.getEventById(logEv.id), null)
       assert.ok(store.getEventById(qEv2.id))
+
+      // Minimum risk score filter on GET /api/events
+      const qEvHigh = store.insertEvent({
+        ts: '2026-12-17T07:34:00Z',
+        query: "' OR 1=1 --",
+        prediction: 1,
+        confidence: 0.88,
+        verdict: 'Suspicious',
+        attack_type: 'Tautology / Auth Bypass',
+        source_ip: '203.0.113.12',
+        method: 'POST',
+        path: '/login',
+        user_agent: 'Agent',
+        country: 'US',
+        region: null,
+        city: null,
+        lat: null,
+        lon: null,
+        source: 'scanner',
+        alerted: 0,
+        detector: 'default-logistic',
+        log_line: null,
+      })
+
+      const badMinRisk = await fetch(`${base}/api/events?min_risk=150`, { headers: viewerHeaders })
+      assert.equal(badMinRisk.status, 400)
+      const badMinRiskAlpha = await fetch(`${base}/api/events?min_risk=abc`, { headers: viewerHeaders })
+      assert.equal(badMinRiskAlpha.status, 400)
+
+      const highRiskEvents = (await (
+        await fetch(`${base}/api/events?verdict=Suspicious&min_risk=75`, { headers: viewerHeaders })
+      ).json()) as { total: number; events: Array<{ id: number }> }
+      assert.equal(highRiskEvents.total, 1)
+      assert.equal(highRiskEvents.events[0].id, qEvHigh.id)
+
+      // Per-channel notification rules API rejects mutations when channel is disabled, persists when enabled
+      const disabledAlertPut = await fetch(`${base}/api/notifications/email/alerts`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', ...adminHeaders },
+        body: JSON.stringify({ alert_min_risk: 75, alert_sources: ['query_scan'] }),
+      })
+      assert.equal(disabledAlertPut.status, 400)
+
+      store.setSetting('notifications', {
+        alert_min_risk: 50,
+        email: {
+          enabled: true,
+          alert_enabled: true,
+          host: 'smtp.example.com',
+          port: 587,
+          tls: 'starttls',
+          username: 'alerts@example.com',
+          password: 'secret',
+          sender: 'alerts@example.com',
+          recipient: 'sec@example.com',
+          recipients: ['sec@example.com', 'noc@example.com'],
+        },
+        telegram: { enabled: false, alert_enabled: false, token: '', chat_id: '', chat_ids: [], recipients: [] },
+      })
+
+      const enabledAlertPut = await fetch(`${base}/api/notifications/email/alerts`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', ...adminHeaders },
+        body: JSON.stringify({
+          alert_enabled: true,
+          alert_recipients: ['noc@example.com'],
+          alert_sources: ['query_scan'],
+          alert_min_risk: 82,
+        }),
+      })
+      assert.equal(enabledAlertPut.status, 200)
+      const alertJson = (await enabledAlertPut.json()) as {
+        email: { alert_min_risk: number; alert_sources: string[] | null; alert_recipients: string[] | null }
+      }
+      assert.equal(alertJson.email.alert_min_risk, 82)
+      assert.deepEqual(alertJson.email.alert_sources, ['query_scan'])
+      assert.deepEqual(alertJson.email.alert_recipients, ['noc@example.com'])
     } finally {
       stopMonitors()
       await new Promise<void>((resolve) => server.close(() => resolve()))
@@ -410,3 +487,4 @@ describe('Telemetry source keys, 30-min chart buckets, individual delete, and Pr
     }
   })
 })
+

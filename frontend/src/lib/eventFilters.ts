@@ -6,6 +6,7 @@ export type AlertFilter = 'all' | '1' | '0'
 export interface EventFilters {
   verdict: VerdictFilter
   attackType: string
+  minRisk: number
   alerted: AlertFilter
   from: string
   until: string
@@ -15,6 +16,7 @@ export interface EventFilters {
 export interface EventQuery {
   verdict?: VerdictFilter
   attack_type?: string
+  min_risk?: number
   alerted?: '1' | '0'
   from?: string
   until?: string
@@ -25,10 +27,17 @@ export interface EventQuery {
 export const emptyFilters: EventFilters = {
   verdict: 'all',
   attackType: '',
+  minRisk: 0,
   alerted: 'all',
   from: '',
   until: '',
   sources: [],
+}
+
+export function getRiskBoundsForVerdict(verdict: VerdictFilter): { min: number; max: number } {
+  if (verdict === 'Suspicious') return { min: 50, max: 100 }
+  if (verdict === 'Normal') return { min: 0, max: 50 }
+  return { min: 0, max: 100 }
 }
 
 export function getEventSourceKey(
@@ -62,9 +71,15 @@ export function localDateTimeToIso(value: string, afterMinute = false): string |
 }
 
 export function eventQuery(filters: EventFilters, search: string): EventQuery {
+  const bounds = getRiskBoundsForVerdict(filters.verdict)
+  const clampedRisk = Math.max(
+    bounds.min,
+    Math.min(bounds.max, Math.round(Number.isFinite(filters.minRisk) ? filters.minRisk : bounds.min)),
+  )
   return {
     verdict: filters.verdict !== 'all' ? filters.verdict : undefined,
-    attack_type: filters.verdict !== 'Normal' ? filters.attackType || undefined : undefined,
+    attack_type: filters.verdict === 'Suspicious' ? filters.attackType || undefined : undefined,
+    min_risk: clampedRisk > bounds.min ? clampedRisk : undefined,
     alerted: filters.alerted !== 'all' ? filters.alerted : undefined,
     from: localDateTimeToIso(filters.from),
     until: localDateTimeToIso(filters.until, true),
@@ -82,6 +97,7 @@ export function matchingEvents(events: ScanEvent[], query: EventQuery): ScanEven
   return events.filter((event) => {
     if (query.verdict && event.verdict !== query.verdict) return false
     if (query.attack_type && (event.prediction !== 1 || event.attack_type !== query.attack_type)) return false
+    if (query.min_risk !== undefined && event.confidence * 100 + 1e-9 < query.min_risk) return false
     if (query.alerted !== undefined && Number(!!event.alerted) !== Number(query.alerted)) return false
     if (query.sources?.length && !query.sources.includes(getEventSourceKey(event))) return false
     const time = Date.parse(event.ts)

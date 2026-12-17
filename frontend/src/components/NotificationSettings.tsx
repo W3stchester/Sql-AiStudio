@@ -1,14 +1,14 @@
 import { useEffect, useRef, useState, type CSSProperties, type FormEvent } from 'react'
-import { AlertCircle, Bell, Loader2, Mail, Plug, Plus, Send, Trash2, X } from 'lucide-react'
+import { AlertCircle, AlertTriangle, Bell, Loader2, Mail, Plug, Plus, Send, Trash2, X } from 'lucide-react'
 import { sameStringList } from '../lib/format'
 import { apiRequest } from '../lib/modelLab'
 import { adminHeaders, isAdminAuthError } from '../lib/storage'
 import { toast } from '../lib/toastStore'
-import type { NotificationsSection, TelegramRecipient } from '../types'
+import type { NotificationsSection, TelemetrySourceOption, TelegramRecipient } from '../types'
 import AdminAccess from './AdminAccess'
 import ChoiceMenu from './ChoiceMenu'
 import Dialog from './Dialog'
-import RecipientMultiSelect from './RecipientMultiSelect'
+import RecipientMultiSelect, { type RecipientOption } from './RecipientMultiSelect'
 import { NotificationSkeleton } from './Skeleton'
 
 type Channel = 'email' | 'telegram'
@@ -22,6 +22,8 @@ interface Email {
   enabled: boolean
   alert_enabled: boolean
   alert_recipients: string[] | null
+  alert_min_risk?: number
+  alert_sources?: string[] | null
   configured: boolean
   host: string
   port: number
@@ -37,6 +39,8 @@ interface Telegram {
   enabled: boolean
   alert_enabled: boolean
   alert_recipients: string[] | null
+  alert_min_risk?: number
+  alert_sources?: string[] | null
   configured: boolean
   chat_id: string
   chat_ids: string[]
@@ -55,6 +59,11 @@ type Config =
     }
 
 let cachedConfig: Config | undefined
+let cachedSources: TelemetrySourceOption[] | undefined
+
+const DEFAULT_FALLBACK_SOURCES: TelemetrySourceOption[] = [
+  { id: 'query_scan', label: 'Query Scan', sublabel: 'Manual & API query scans', kind: 'query_scan', count: 0 },
+]
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 const CHAT_ID_RE = /^-?[1-9][0-9]{0,15}$/
@@ -65,9 +74,40 @@ const PREREQ_ERROR: Record<Channel, string> = {
 }
 
 
+const ALERT_MIN_RISK_BOUND = 50
+const ALERT_MAX_RISK_BOUND = 100
+
+function clampAlertRisk(value: number): number {
+  if (!Number.isFinite(value)) return ALERT_MIN_RISK_BOUND
+  return Math.max(ALERT_MIN_RISK_BOUND, Math.min(ALERT_MAX_RISK_BOUND, Math.round(value)))
+}
+
 function sameTelegramList(a: readonly TelegramRecipient[], b: readonly TelegramRecipient[]): boolean {
   if (a.length !== b.length) return false
   return a.every((item, idx) => item.chat_id === b[idx].chat_id && item.name === b[idx].name)
+}
+
+function buildSourceOptions(
+  available: TelemetrySourceOption[],
+  selected: string[] | null | undefined,
+): RecipientOption[] {
+  const map = new Map<string, RecipientOption>()
+  const baseList = available.length > 0 ? available : DEFAULT_FALLBACK_SOURCES
+  for (const s of baseList) {
+    map.set(s.id, { id: s.id, label: s.label, ...(s.sublabel ? { sublabel: s.sublabel } : {}) })
+  }
+  if (Array.isArray(selected)) {
+    for (const id of selected) {
+      if (!map.has(id)) {
+        map.set(id, {
+          id,
+          label: id === 'query_scan' ? 'Query Scan' : id.replace(/^log:/, '').replace(/^log_name:/, ''),
+          ...(id.startsWith('log:') ? { sublabel: id.slice(4) } : {}),
+        })
+      }
+    }
+  }
+  return Array.from(map.values())
 }
 
 export default function NotificationSettings({
@@ -118,9 +158,33 @@ export default function NotificationSettings({
   const [telegramNameDraft, setTelegramNameDraft] = useState('')
   const [telegramIdDraft, setTelegramIdDraft] = useState('')
 
-  // Minimum risk score threshold (%) for triggering alerts
-  const [alertMinRisk, setAlertMinRisk] = useState<number>(() =>
-    cachedConfig?.available && typeof cachedConfig.alert_min_risk === 'number' ? cachedConfig.alert_min_risk : 50,
+  // Per-channel minimum risk score thresholds (50%-100%) for triggering alerts
+  const [emailAlertMinRisk, setEmailAlertMinRisk] = useState<number>(() =>
+    cachedConfig?.available
+      ? clampAlertRisk(cachedConfig.email.alert_min_risk ?? cachedConfig.alert_min_risk ?? ALERT_MIN_RISK_BOUND)
+      : ALERT_MIN_RISK_BOUND,
+  )
+  const [telegramAlertMinRisk, setTelegramAlertMinRisk] = useState<number>(() =>
+    cachedConfig?.available
+      ? clampAlertRisk(cachedConfig.telegram.alert_min_risk ?? cachedConfig.alert_min_risk ?? ALERT_MIN_RISK_BOUND)
+      : ALERT_MIN_RISK_BOUND,
+  )
+  const [emailRiskInputText, setEmailRiskInputText] = useState<string>(() =>
+    String(
+      cachedConfig?.available
+        ? clampAlertRisk(cachedConfig.email.alert_min_risk ?? cachedConfig.alert_min_risk ?? ALERT_MIN_RISK_BOUND)
+        : ALERT_MIN_RISK_BOUND,
+    ),
+  )
+  const [telegramRiskInputText, setTelegramRiskInputText] = useState<string>(() =>
+    String(
+      cachedConfig?.available
+        ? clampAlertRisk(cachedConfig.telegram.alert_min_risk ?? cachedConfig.alert_min_risk ?? ALERT_MIN_RISK_BOUND)
+        : ALERT_MIN_RISK_BOUND,
+    ),
+  )
+  const [availableSources, setAvailableSources] = useState<TelemetrySourceOption[]>(
+    () => cachedSources ?? DEFAULT_FALLBACK_SOURCES,
   )
 
   // Confirmation dialog state before removing a recipient chip
@@ -136,14 +200,27 @@ export default function NotificationSettings({
     email: { hasValue: false, value: null },
     telegram: { hasValue: false, value: null },
   })
+  const alertSrcInFlight = useRef<Record<Channel, boolean>>({ email: false, telegram: false })
+  const alertSrcQueued = useRef<Record<Channel, { hasValue: boolean; value: string[] | null }>>({
+    email: { hasValue: false, value: null },
+    telegram: { hasValue: false, value: null },
+  })
 
   function syncFromConfig(next: Config, resetSecrets: Channel | 'all' = 'all') {
     cachedConfig = next
     setConfig(next)
     if (next.available) {
-      if (typeof next.alert_min_risk === 'number') {
-        setAlertMinRisk(Math.max(0, Math.min(100, Math.round(next.alert_min_risk))))
-      }
+      const fallbackRisk = typeof next.alert_min_risk === 'number' ? next.alert_min_risk : ALERT_MIN_RISK_BOUND
+      const emailRisk = clampAlertRisk(
+        typeof next.email.alert_min_risk === 'number' ? next.email.alert_min_risk : fallbackRisk,
+      )
+      const tgRisk = clampAlertRisk(
+        typeof next.telegram.alert_min_risk === 'number' ? next.telegram.alert_min_risk : fallbackRisk,
+      )
+      setEmailAlertMinRisk(emailRisk)
+      setTelegramAlertMinRisk(tgRisk)
+      setEmailRiskInputText(String(emailRisk))
+      setTelegramRiskInputText(String(tgRisk))
       setEmailHost(next.email.host)
       setEmailPort(String(next.email.port))
       setTls(next.email.tls)
@@ -162,12 +239,45 @@ export default function NotificationSettings({
     }
   }
 
+  async function loadSources(signal?: AbortSignal) {
+    try {
+      const scopeRes = await apiRequest<{ sources?: TelemetrySourceOption[] }>('/api/preferences/telemetry-scope', {
+        headers: adminHeaders(),
+        signal,
+      })
+      if (signal?.aborted) return
+      if (Array.isArray(scopeRes?.sources) && scopeRes.sources.length > 0) {
+        cachedSources = scopeRes.sources
+        setAvailableSources(scopeRes.sources)
+        return
+      }
+    } catch {
+      if (signal?.aborted) return
+    }
+    try {
+      const telRes = await apiRequest<{ sources?: TelemetrySourceOption[] }>('/api/telemetry-sources', {
+        headers: adminHeaders(),
+        signal,
+      })
+      if (signal?.aborted) return
+      if (Array.isArray(telRes?.sources) && telRes.sources.length > 0) {
+        cachedSources = telRes.sources
+        setAvailableSources(telRes.sources)
+      }
+    } catch {
+      // Keep fallback sources if telemetry sources endpoint is unavailable
+    }
+  }
+
   async function load(signal?: AbortSignal) {
     setLoadFailed('')
     setNeedsAdmin(false)
     setBusy('load', true)
     try {
-      const response = await apiRequest<Config>('/api/notifications', { headers: adminHeaders(), signal })
+      const [response] = await Promise.all([
+        apiRequest<Config>('/api/notifications', { headers: adminHeaders(), signal }),
+        loadSources(signal),
+      ])
       syncFromConfig(response)
     } catch (failure) {
       if (signal?.aborted) return
@@ -358,13 +468,71 @@ export default function NotificationSettings({
     }
   }
 
-  async function saveAlertThreshold(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    if (!config?.available || pending.threshold) return
-    const clamped = Math.max(0, Math.min(100, Math.round(Number.isFinite(alertMinRisk) ? alertMinRisk : 50)))
-    setBusy('threshold', true)
+  async function updateAlertSources(channel: Channel, nextSources: string[] | null) {
+    if (!config?.available) return
+    const key = channel + 'alertsrc'
+    const label = channel === 'email' ? 'Email' : 'Telegram'
+
+    setConfig((prev) => {
+      if (!prev?.available) return prev
+      const nextCfg: Config = {
+        ...prev,
+        [channel]: { ...prev[channel], alert_sources: nextSources },
+      }
+      cachedConfig = nextCfg
+      return nextCfg
+    })
+
+    alertSrcQueued.current[channel] = { hasValue: true, value: nextSources }
+    if (alertSrcInFlight.current[channel]) return
+
+    alertSrcInFlight.current[channel] = true
+    setBusy(key, true)
     try {
-      const updated = await apiRequest<Config>('/api/notifications/threshold', {
+      while (alertSrcQueued.current[channel].hasValue) {
+        const toSend = alertSrcQueued.current[channel].value
+        alertSrcQueued.current[channel] = { hasValue: false, value: null }
+        const updated = await apiRequest<Config>(`/api/notifications/${channel}/alerts`, {
+          method: 'PUT',
+          headers: { ...adminHeaders(), 'Content-Type': 'application/json' },
+          body: JSON.stringify({ alert_sources: toSend }),
+        })
+        if (!alertSrcQueued.current[channel].hasValue) {
+          syncFromConfig(updated)
+        }
+        setNeedsAdmin(false)
+      }
+    } catch (failure) {
+      alertSrcQueued.current[channel] = { hasValue: false, value: null }
+      const msg = failure instanceof Error ? failure.message : `Could not update ${label} event sources.`
+      if (isAdminAuthError(msg)) setNeedsAdmin(true)
+      toast.error(`Failed to update ${label} sources`, msg)
+      void load()
+    } finally {
+      alertSrcInFlight.current[channel] = false
+      setBusy(key, false)
+    }
+  }
+
+  async function saveChannelAlertThreshold(channel: Channel, event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const key = channel + 'threshold'
+    if (!config?.available || pending[key] || !config[channel].enabled) return
+    const rawText = channel === 'email' ? emailRiskInputText : telegramRiskInputText
+    const rawNum = Number(rawText)
+    const fallbackNum = channel === 'email' ? emailAlertMinRisk : telegramAlertMinRisk
+    const clamped = clampAlertRisk(rawText.trim() !== '' && Number.isFinite(rawNum) ? rawNum : fallbackNum)
+    if (channel === 'email') {
+      setEmailAlertMinRisk(clamped)
+      setEmailRiskInputText(String(clamped))
+    } else {
+      setTelegramAlertMinRisk(clamped)
+      setTelegramRiskInputText(String(clamped))
+    }
+    const label = channel === 'email' ? 'Email' : 'Telegram'
+    setBusy(key, true)
+    try {
+      const updated = await apiRequest<Config>(`/api/notifications/${channel}/alerts`, {
         method: 'PUT',
         headers: { ...adminHeaders(), 'Content-Type': 'application/json' },
         body: JSON.stringify({ alert_min_risk: clamped }),
@@ -372,15 +540,15 @@ export default function NotificationSettings({
       syncFromConfig(updated)
       setNeedsAdmin(false)
       toast.success(
-        'Alert threshold updated',
-        `Alerts will only trigger for suspicious events with risk score ≥ ${clamped}%.`,
+        `${label} alert threshold updated`,
+        `${label} alerts will trigger when risk score ≥ ${clamped}%.`,
       )
     } catch (failure) {
-      const msg = failure instanceof Error ? failure.message : 'Could not update alert risk score threshold.'
+      const msg = failure instanceof Error ? failure.message : `Could not update ${label} alert risk threshold.`
       if (isAdminAuthError(msg)) setNeedsAdmin(true)
-      toast.error('Failed to update alert threshold', msg)
+      toast.error(`Failed to update ${label} threshold`, msg)
     } finally {
-      setBusy('threshold', false)
+      setBusy(key, false)
     }
   }
 
@@ -509,9 +677,16 @@ export default function NotificationSettings({
         !sameTelegramList(telegramRecipients, savedTelegramRecipients)),
   )
 
-  const savedAlertMinRisk =
-    config?.available && typeof config.alert_min_risk === 'number' ? Math.round(config.alert_min_risk) : 50
-  const thresholdDirty = Boolean(config?.available && Math.round(alertMinRisk) !== savedAlertMinRisk)
+  const savedEmailAlertMinRisk = config?.available
+    ? clampAlertRisk(config.email.alert_min_risk ?? config.alert_min_risk ?? ALERT_MIN_RISK_BOUND)
+    : ALERT_MIN_RISK_BOUND
+  const savedTelegramAlertMinRisk = config?.available
+    ? clampAlertRisk(config.telegram.alert_min_risk ?? config.alert_min_risk ?? ALERT_MIN_RISK_BOUND)
+    : ALERT_MIN_RISK_BOUND
+  const emailThresholdDirty = Boolean(config?.available && clampAlertRisk(emailAlertMinRisk) !== savedEmailAlertMinRisk)
+  const telegramThresholdDirty = Boolean(
+    config?.available && clampAlertRisk(telegramAlertMinRisk) !== savedTelegramAlertMinRisk,
+  )
 
   return (
     <section className="page-section" aria-label="Alerts and external connections">
@@ -567,186 +742,222 @@ export default function NotificationSettings({
                 <span className="pref-section-kicker">Real-Time Alerting</span>
                 <h2 id="notif-section-heading">Notification</h2>
                 <p>
-                  Enable or pause real-time security alerts, choose target recipients per channel, and set the minimum risk threshold.
+                  Configure independent alert rules, recipients, event sources, and minimum risk thresholds for each active channel.
                 </p>
               </div>
               <Bell size={18} aria-hidden="true" />
             </div>
 
-            <section className="panel extra-panel alerts-control-panel" aria-labelledby="alert-notifications-heading">
-              <div className="section-head">
-                <div>
-                  <h2 id="alert-notifications-heading">Alert Notifications</h2>
-                  <p>Enable or pause real-time security alerts and pick target recipients for each connected channel.</p>
-                </div>
-                <Bell size={17} aria-hidden="true" />
-              </div>
+            <div className="channel-grid" role="group" aria-label="Per-channel alert notification rules">
+              {(['email', 'telegram'] as const).map((channel) => {
+                const isEmail = channel === 'email'
+                const label = isEmail ? 'Email' : 'Telegram'
+                const chCfg = config[channel]
+                const connected = chCfg.enabled
+                const alertActive = connected && chCfg.alert_enabled
+                const savedMinRisk = isEmail ? savedEmailAlertMinRisk : savedTelegramAlertMinRisk
+                const draftMinRisk = clampAlertRisk(isEmail ? emailAlertMinRisk : telegramAlertMinRisk)
+                const riskInputText = isEmail ? emailRiskInputText : telegramRiskInputText
+                const setDraftMinRisk = isEmail ? setEmailAlertMinRisk : setTelegramAlertMinRisk
+                const setRiskInputText = isEmail ? setEmailRiskInputText : setTelegramRiskInputText
+                const thresholdDirty = isEmail ? emailThresholdDirty : telegramThresholdDirty
+                const riskPct =
+                  ((draftMinRisk - ALERT_MIN_RISK_BOUND) / (ALERT_MAX_RISK_BOUND - ALERT_MIN_RISK_BOUND)) * 100
+                const channelState = !connected ? 'disabled' : alertActive ? 'active' : 'paused'
+                const recipientOptions: RecipientOption[] = isEmail
+                  ? config.email.recipients.map((addr) => ({ id: addr, label: addr }))
+                  : config.telegram.recipients.map((r) => ({ id: r.chat_id, label: r.name, sublabel: r.chat_id }))
+                const sourceOptions = buildSourceOptions(availableSources, chCfg.alert_sources)
+                const sourceSummary =
+                  chCfg.alert_sources === null || chCfg.alert_sources === undefined
+                    ? 'All sources'
+                    : chCfg.alert_sources.length === 0
+                      ? '0 sources'
+                      : `${chCfg.alert_sources.length} source${chCfg.alert_sources.length === 1 ? '' : 's'}`
 
-            <div className="alerts-toggle-grid" role="group" aria-label="Security alert notification channels">
-              <div className="mode-row-with-recipients">
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={config.email.enabled && config.email.alert_enabled}
-                  aria-busy={!!pending.emailalert}
-                  className="export-mode-row"
-                  data-active={config.email.enabled && config.email.alert_enabled}
-                  data-disabled={!config.email.enabled}
-                  data-loading={!!pending.emailalert}
-                  disabled={!config.email.enabled || !!pending.emailalert || !!pending.emailtoggle}
-                  onClick={() => void toggleAlertNotification('email')}
-                >
-                  <span className="export-mode-icon">
-                    {pending.emailalert ? (
-                      <Loader2 size={15} className="spin-icon" aria-hidden="true" />
-                    ) : (
-                      <Mail size={15} aria-hidden="true" />
-                    )}
-                  </span>
-                  <span className="export-mode-text">
-                    <strong>
-                      Email notifications
-                      {!config.email.enabled && <span className="channel-disabled-badge">Disabled</span>}
-                    </strong>
-                    <small>
-                      {!config.email.enabled
-                        ? 'Connect and enable Email in External Connections first'
-                        : config.email.alert_enabled
-                          ? 'Sending HTML alert emails when SQLi attacks are detected'
-                          : 'Paused — Email remains connected for exports & backups'}
-                    </small>
-                  </span>
-                  <span className="export-switch-track" aria-hidden="true">
-                    <span className="export-switch-thumb">
-                      {pending.emailalert && <Loader2 size={10} className="spin-icon switch-spinner" />}
-                    </span>
-                  </span>
-                </button>
-                <RecipientMultiSelect
-                  label="Email alert recipients"
-                  options={config.email.recipients.map((addr) => ({ id: addr, label: addr }))}
-                  selected={config.email.alert_recipients}
-                  caseInsensitive
-                  loading={!!pending.emailalertrec}
-                  disabled={
-                    !config.email.enabled ||
-                    !config.email.alert_enabled ||
-                    config.email.recipients.length <= 1
-                  }
-                  onChange={(next) => void updateAlertRecipients('email', next)}
-                />
-              </div>
+                return (
+                  <article
+                    key={channel}
+                    className="channel-card"
+                    data-active={alertActive}
+                    data-connected={connected}
+                    aria-labelledby={`alert-card-${channel}-heading`}
+                  >
+                    <div className="channel-card-head">
+                      <div className="channel-title-group">
+                        <span className="channel-icon-box" data-enabled={alertActive}>
+                          {isEmail ? <Mail size={17} aria-hidden="true" /> : <Send size={16} aria-hidden="true" />}
+                        </span>
+                        <div>
+                          <h3 id={`alert-card-${channel}-heading`}>{label} Notifications</h3>
+                          <div className="channel-meta">
+                            <span className="channel-meta-state" data-enabled={alertActive} data-state={channelState}>
+                              {!connected ? 'Disabled' : alertActive ? 'Active' : 'Paused'}
+                            </span>
+                            <span aria-hidden="true">-</span>
+                            <span>{sourceSummary}</span>
+                            <span aria-hidden="true">-</span>
+                            <span>Min risk {savedMinRisk}%</span>
+                          </div>
+                        </div>
+                      </div>
+                      <label
+                        className="switch"
+                        aria-label={`Enable ${label} alert notifications`}
+                        data-disabled={!connected}
+                        data-loading={!!pending[channel + 'alert']}
+                        title={!connected ? `Enable ${label} in External Connections first` : undefined}
+                      >
+                        <input
+                          type="checkbox"
+                          role="switch"
+                          aria-busy={!!pending[channel + 'alert']}
+                          checked={alertActive}
+                          disabled={!connected || !!pending[channel + 'alert'] || !!pending[channel + 'toggle']}
+                          onChange={() => void toggleAlertNotification(channel)}
+                        />
+                        <span className="switch-track">
+                          <span className="switch-thumb">
+                            {pending[channel + 'alert'] && (
+                              <Loader2 size={11} className="spin-icon switch-spinner" aria-hidden="true" />
+                            )}
+                          </span>
+                        </span>
+                      </label>
+                    </div>
 
-              <div className="mode-row-with-recipients">
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={config.telegram.enabled && config.telegram.alert_enabled}
-                  aria-busy={!!pending.telegramalert}
-                  className="export-mode-row"
-                  data-active={config.telegram.enabled && config.telegram.alert_enabled}
-                  data-disabled={!config.telegram.enabled}
-                  data-loading={!!pending.telegramalert}
-                  disabled={!config.telegram.enabled || !!pending.telegramalert || !!pending.telegramtoggle}
-                  onClick={() => void toggleAlertNotification('telegram')}
-                >
-                  <span className="export-mode-icon">
-                    {pending.telegramalert ? (
-                      <Loader2 size={15} className="spin-icon" aria-hidden="true" />
-                    ) : (
-                      <Send size={15} aria-hidden="true" />
-                    )}
-                  </span>
-                  <span className="export-mode-text">
-                    <strong>
-                      Telegram notifications
-                      {!config.telegram.enabled && <span className="channel-disabled-badge">Disabled</span>}
-                    </strong>
-                    <small>
-                      {!config.telegram.enabled
-                        ? 'Connect and enable Telegram in External Connections first'
-                        : config.telegram.alert_enabled
-                          ? 'Sending interactive Telegram alerts for flagged requests'
-                          : 'Paused — Telegram remains connected for exports & backups'}
-                    </small>
-                  </span>
-                  <span className="export-switch-track" aria-hidden="true">
-                    <span className="export-switch-thumb">
-                      {pending.telegramalert && <Loader2 size={10} className="spin-icon switch-spinner" />}
-                    </span>
-                  </span>
-                </button>
-                <RecipientMultiSelect
-                  label="Telegram alert recipients"
-                  options={config.telegram.recipients.map((r) => ({
-                    id: r.chat_id,
-                    label: r.name,
-                    sublabel: r.chat_id,
-                  }))}
-                  selected={config.telegram.alert_recipients}
-                  loading={!!pending.telegramalertrec}
-                  disabled={
-                    !config.telegram.enabled ||
-                    !config.telegram.alert_enabled ||
-                    config.telegram.recipients.length <= 1
-                  }
-                  onChange={(next) => void updateAlertRecipients('telegram', next)}
-                />
-              </div>
+                    <div className="channel-card-body">
+                      {!connected && (
+                        <div className="notif-channel-locked-note" role="note">
+                          <span className="notif-locked-icon" aria-hidden="true">
+                            <AlertTriangle size={15} />
+                          </span>
+                          <p>
+                            {label} is not configured or enabled yet. Enable it in{' '}
+                            <strong>External Connections</strong> to customize recipients, event sources, and risk
+                            threshold.
+                          </p>
+                          <button
+                            type="button"
+                            className="notif-locked-action"
+                            onClick={() => onSelectSection?.('connections')}
+                          >
+                            <Plug size={13} aria-hidden="true" />
+                            Open External Connections
+                          </button>
+                        </div>
+                      )}
+
+                      <div className="field-row" data-disabled={!connected}>
+                        <div className="form-field">
+                          <span>Alert recipients</span>
+                          <RecipientMultiSelect
+                            label={`${label} alert recipients`}
+                            variant="recipients"
+                            options={recipientOptions}
+                            selected={chCfg.alert_recipients}
+                            caseInsensitive={isEmail}
+                            loading={!!pending[channel + 'alertrec']}
+                            disabled={!connected || recipientOptions.length <= 1}
+                            onChange={(next) => void updateAlertRecipients(channel, next)}
+                          />
+                        </div>
+
+                        <div className="form-field">
+                          <span>Event sources</span>
+                          <RecipientMultiSelect
+                            label={`${label} alert sources`}
+                            variant="sources"
+                            options={sourceOptions}
+                            selected={chCfg.alert_sources ?? null}
+                            loading={!!pending[channel + 'alertsrc']}
+                            disabled={!connected || sourceOptions.length <= 1}
+                            onChange={(next) => void updateAlertSources(channel, next)}
+                          />
+                        </div>
+                      </div>
+
+                      <form
+                        className="alert-threshold-box channel-threshold-box"
+                        data-disabled={!connected}
+                        onSubmit={(e) => void saveChannelAlertThreshold(channel, e)}
+                      >
+                        <div className="alert-threshold-copy">
+                          <strong>Minimum risk score</strong>
+                          <small>
+                            Send {label} alerts only for suspicious detections from {draftMinRisk}% to 100%.
+                          </small>
+                        </div>
+                        <div className="alert-threshold-controls">
+                          <input
+                            type="range"
+                            className="alert-threshold-slider"
+                            aria-label={`${label} minimum risk score percentage`}
+                            min={ALERT_MIN_RISK_BOUND}
+                            max={ALERT_MAX_RISK_BOUND}
+                            step={1}
+                            disabled={!connected}
+                            value={draftMinRisk}
+                            style={{ '--risk-pct': `${riskPct}%` } as CSSProperties}
+                            onChange={(e) => {
+                              const next = clampAlertRisk(
+                                Number.isFinite(e.target.valueAsNumber) ? e.target.valueAsNumber : ALERT_MIN_RISK_BOUND,
+                              )
+                              setDraftMinRisk(next)
+                              setRiskInputText(String(next))
+                            }}
+                          />
+                          <label
+                            className="alert-threshold-input-wrap"
+                            aria-label={`${label} minimum risk score input`}
+                          >
+                            <input
+                              type="number"
+                              min={ALERT_MIN_RISK_BOUND}
+                              max={ALERT_MAX_RISK_BOUND}
+                              step={1}
+                              disabled={!connected}
+                              value={riskInputText}
+                              onChange={(e) => {
+                                const raw = e.target.value
+                                setRiskInputText(raw)
+                                if (raw === '') return
+                                const num = Number(raw)
+                                if (Number.isFinite(num)) {
+                                  const rounded = Math.round(num)
+                                  if (rounded >= ALERT_MIN_RISK_BOUND && rounded <= ALERT_MAX_RISK_BOUND) {
+                                    setDraftMinRisk(rounded)
+                                  }
+                                }
+                              }}
+                              onBlur={() => {
+                                const parsed = Number(riskInputText)
+                                const next = clampAlertRisk(
+                                  riskInputText.trim() !== '' && Number.isFinite(parsed) ? parsed : ALERT_MIN_RISK_BOUND,
+                                )
+                                setDraftMinRisk(next)
+                                setRiskInputText(String(next))
+                              }}
+                            />
+                            <span>%</span>
+                          </label>
+                          <button
+                            type="submit"
+                            className="primary-button"
+                            disabled={!connected || !thresholdDirty || !!pending[channel + 'threshold']}
+                          >
+                            {pending[channel + 'threshold'] && (
+                              <Loader2 size={14} className="spin-icon" aria-hidden="true" />
+                            )}
+                            {pending[channel + 'threshold'] ? 'Saving…' : 'Save'}
+                          </button>
+                        </div>
+                      </form>
+                    </div>
+                  </article>
+                )
+              })}
             </div>
-
-            <form className="alert-threshold-box" onSubmit={(e) => void saveAlertThreshold(e)}>
-              <div className="alert-threshold-copy">
-                <strong>Minimum risk score for alerts</strong>
-                <small>
-                  Trigger real-time Email and Telegram alerts only when a suspicious event reaches at least this risk
-                  score.
-                </small>
-              </div>
-              <div className="alert-threshold-controls">
-                <input
-                  type="range"
-                  className="alert-threshold-slider"
-                  aria-label="Minimum risk score threshold percentage"
-                  min={0}
-                  max={100}
-                  step={1}
-                  value={alertMinRisk}
-                  style={{ '--risk-pct': `${alertMinRisk}%` } as CSSProperties}
-                  onChange={(e) => setAlertMinRisk(Math.max(0, Math.min(100, e.target.valueAsNumber || 0)))}
-                />
-                <label className="alert-threshold-input-wrap" aria-label="Minimum risk score percentage input">
-                  <input
-                    type="number"
-                    min={0}
-                    max={100}
-                    step={1}
-                    value={alertMinRisk}
-                    onChange={(e) => {
-                      const raw = e.target.value
-                      if (raw === '') {
-                        setAlertMinRisk(0)
-                        return
-                      }
-                      const num = Number(raw)
-                      if (Number.isFinite(num)) {
-                        setAlertMinRisk(Math.max(0, Math.min(100, Math.round(num))))
-                      }
-                    }}
-                  />
-                  <span>%</span>
-                </label>
-                <button
-                  type="submit"
-                  className="primary-button"
-                  disabled={!thresholdDirty || !!pending.threshold}
-                >
-                  {pending.threshold && <Loader2 size={14} className="spin-icon" aria-hidden="true" />}
-                  {pending.threshold ? 'Saving…' : 'Save'}
-                </button>
-              </div>
-            </form>
-            </section>
           </section>
         ) : (
           <section className="pref-section-block" aria-labelledby="conn-section-heading">

@@ -45,6 +45,7 @@ import {
   alertsEnabled,
   getAlertDeliveryJob,
   getAlertMinRisk,
+  getChannelAlertMinRisk,
   getEmailRecipients,
   getNotificationChannels,
   getTelegramChatIds,
@@ -1160,6 +1161,21 @@ export function createApiApp(options: AppOptions = {}): { app: Express; store: M
       if (parsedSources.length > 0) requestedSources = parsedSources
     }
 
+    let minRisk: number | undefined
+    if (req.query.min_risk !== undefined && req.query.min_risk !== '') {
+      const rawMinRisk = typeof req.query.min_risk === 'string' ? req.query.min_risk.trim() : ''
+      if (!/^\d+(?:\.\d+)?$/.test(rawMinRisk)) {
+        res.status(400).json({ error: 'Query parameter "min_risk" must be a number between 0 and 100.' })
+        return
+      }
+      const parsedMinRisk = Number(rawMinRisk)
+      if (!Number.isFinite(parsedMinRisk) || parsedMinRisk < 0 || parsedMinRisk > 100) {
+        res.status(400).json({ error: 'Query parameter "min_risk" must be a number between 0 and 100.' })
+        return
+      }
+      minRisk = parsedMinRisk
+    }
+
     const configuredScope = getTelemetryScope()
     const effectiveSources =
       configuredScope === null
@@ -1177,6 +1193,7 @@ export function createApiApp(options: AppOptions = {}): { app: Express; store: M
       alerted: alerted && alerted.toLowerCase() !== 'all' ? alerted : undefined,
       before_id: beforeId,
       sources: effectiveSources,
+      min_risk: minRisk,
     })
     res.json(page)
   })
@@ -2054,6 +2071,8 @@ export function createApiApp(options: AppOptions = {}): { app: Express; store: M
         recipients: emailRecipients,
         alert_enabled: channels.email.alert_enabled !== false,
         alert_recipients: Array.isArray(channels.email.alert_recipients) ? channels.email.alert_recipients : null,
+        alert_min_risk: getChannelAlertMinRisk(channels.email, channels),
+        alert_sources: Array.isArray(channels.email.alert_sources) ? channels.email.alert_sources : null,
         configured: isChannelConfigured('email', channels.email),
         has_secret: Boolean(password),
       },
@@ -2064,6 +2083,8 @@ export function createApiApp(options: AppOptions = {}): { app: Express; store: M
         recipients: telegramRecipients,
         alert_enabled: channels.telegram.alert_enabled !== false,
         alert_recipients: Array.isArray(channels.telegram.alert_recipients) ? channels.telegram.alert_recipients : null,
+        alert_min_risk: getChannelAlertMinRisk(channels.telegram, channels),
+        alert_sources: Array.isArray(channels.telegram.alert_sources) ? channels.telegram.alert_sources : null,
         configured: isChannelConfigured('telegram', channels.telegram),
         has_secret: Boolean(token),
       },
@@ -2081,7 +2102,20 @@ export function createApiApp(options: AppOptions = {}): { app: Express; store: M
     try {
       const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? (req.body as Record<string, unknown>) : {}
       const alertMinRisk = validateAlertMinRisk(body.alert_min_risk)
-      store.setSetting('notifications', { ...channels, alert_min_risk: alertMinRisk })
+      const targetChannel = body.channel === 'email' || body.channel === 'telegram' ? body.channel : null
+      if (targetChannel) {
+        store.setSetting('notifications', {
+          ...channels,
+          [targetChannel]: { ...channels[targetChannel], alert_min_risk: alertMinRisk },
+        })
+      } else {
+        store.setSetting('notifications', {
+          ...channels,
+          alert_min_risk: alertMinRisk,
+          email: { ...channels.email, alert_min_risk: alertMinRisk },
+          telegram: { ...channels.telegram, alert_min_risk: alertMinRisk },
+        })
+      }
       res.json(serializeNotifications())
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid alert risk threshold.' })
@@ -2185,7 +2219,7 @@ export function createApiApp(options: AppOptions = {}): { app: Express; store: M
     }
   })
 
-  app.put('/api/notifications/:channel/alerts', express.json({ limit: '8kb' }), (req: Request, res: Response) => {
+  app.put('/api/notifications/:channel/alerts', express.json({ limit: '16kb' }), (req: Request, res: Response) => {
     const channel = req.params.channel
     if (channel !== 'email' && channel !== 'telegram') {
       res.status(404).json({ error: 'Unknown notification channel.' })
@@ -2194,7 +2228,10 @@ export function createApiApp(options: AppOptions = {}): { app: Express; store: M
     const channels = getNotificationChannels(store)
     try {
       const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? (req.body as Record<string, unknown>) : {}
-      const updated = validateAlertToggle(channel, body.alert_enabled, channels[channel], body.alert_recipients)
+      const updated = validateAlertToggle(channel, body.alert_enabled, channels[channel], body.alert_recipients, {
+        alertMinRisk: body.alert_min_risk,
+        alertSources: body.alert_sources,
+      })
       store.setSetting('notifications', { ...channels, [channel]: updated })
       res.json(serializeNotifications())
     } catch (err) {

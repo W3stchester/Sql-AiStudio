@@ -1,4 +1,4 @@
-import { Check, ChevronDown, Loader2, Users } from 'lucide-react'
+import { Check, ChevronDown, Loader2, SlidersHorizontal, Users } from 'lucide-react'
 import { useId, useLayoutEffect, useRef, useState } from 'react'
 
 export interface RecipientOption {
@@ -15,15 +15,17 @@ export default function RecipientMultiSelect({
   disabled = false,
   loading = false,
   caseInsensitive = false,
+  variant = 'recipients',
 }: {
   label: string
   options: readonly RecipientOption[]
-  /** null means Select All (dynamically includes all configured recipients) */
+  /** null means Select All (dynamically includes all configured items) */
   selected: string[] | null
   onChange: (next: string[] | null) => void
   disabled?: boolean
   loading?: boolean
   caseInsensitive?: boolean
+  variant?: 'recipients' | 'sources'
 }) {
   const [open, setOpen] = useState(false)
   const root = useRef<HTMLDivElement>(null)
@@ -39,7 +41,9 @@ export default function RecipientMultiSelect({
 
   const summaryText =
     options.length === 0
-      ? 'Recipients'
+      ? variant === 'sources'
+        ? 'Sources'
+        : 'Recipients'
       : isAllMode || options.length === 1
         ? `All (${options.length})`
         : activeCount === 0
@@ -144,7 +148,13 @@ export default function RecipientMultiSelect({
           if (!effectivelyDisabled) setOpen((prev) => !prev)
         }}
       >
-        {loading ? <Loader2 size={13} className="spin-icon" aria-hidden="true" /> : <Users size={13} aria-hidden="true" />}
+        {loading ? (
+          <Loader2 size={13} className="spin-icon" aria-hidden="true" />
+        ) : variant === 'sources' ? (
+          <SlidersHorizontal size={13} aria-hidden="true" />
+        ) : (
+          <Users size={13} aria-hidden="true" />
+        )}
         <span>{summaryText}</span>
         <ChevronDown size={13} aria-hidden="true" />
       </button>
@@ -171,7 +181,11 @@ export default function RecipientMultiSelect({
             </span>
             <span className="recipient-multi-copy">
               <strong>Select All</strong>
-              <small>Includes all current &amp; future recipients</small>
+              <small>
+                {variant === 'sources'
+                  ? 'Includes Query Scan & all monitored logs'
+                  : 'Includes all current & future recipients'}
+              </small>
             </span>
           </button>
 
