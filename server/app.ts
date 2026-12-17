@@ -102,6 +102,7 @@ const CUSTOM_LOG_SOURCES_KEY = 'custom_log_sources'
 
 export interface AppOptions {
   baseDir?: string
+  backupBaseDir?: string
   store?: MemoryStore
   authFilePath?: string
   dbPath?: string | null
@@ -198,6 +199,7 @@ export function createApiApp(options: AppOptions = {}): { app: Express; store: M
       ? options.dbPath
       : process.env.SQL_SNIFFER_DB_PATH ??
         (options.authFilePath ? resolve(dirname(authPath), 'sqlsniffer.db') : resolve(baseDir, 'data', 'sqlsniffer.db'))
+  const backupBaseDir = options.backupBaseDir ?? (options.authFilePath ? dirname(authPath) : baseDir)
   const ownsStore = !options.store
   const store = options.store ?? new MemoryStore({ dbPath: resolvedDbPath })
   const auth = new AuthManager(authPath, store.createSessionStore())
@@ -1714,7 +1716,7 @@ export function createApiApp(options: AppOptions = {}): { app: Express; store: M
   app.post('/api/preferences/clear', express.json({ limit: '64kb' }), (req: Request, res: Response) => {
     try {
       const body = (req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as SelectiveClearRequest
-      const result = executeSelectiveClear(store, auth, baseDir, body, stopMonitor)
+      const result = executeSelectiveClear(store, auth, backupBaseDir, body, stopMonitor)
       res.json(result)
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Selective clear failed.' })
@@ -2043,7 +2045,7 @@ export function createApiApp(options: AppOptions = {}): { app: Express; store: M
   }, requireAdmin)
 
   app.get('/api/backups', (_req: Request, res: Response) => {
-    res.json(serializeBackupStatus(store, baseDir))
+    res.json(serializeBackupStatus(store, backupBaseDir))
   })
 
   app.put('/api/backups/config', express.json({ limit: '16kb' }), (req: Request, res: Response) => {
@@ -2051,7 +2053,7 @@ export function createApiApp(options: AppOptions = {}): { app: Express; store: M
       const prev = getBackupConfig(store)
       const next = validateBackupConfigUpdate(req.body, prev)
       store.setSetting('backup_schedule', next)
-      res.json(serializeBackupStatus(store, baseDir))
+      res.json(serializeBackupStatus(store, backupBaseDir))
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid backup schedule configuration.' })
     }
@@ -2099,11 +2101,11 @@ export function createApiApp(options: AppOptions = {}): { app: Express; store: M
             }
           })
       }
-      const run = await executeBackup(store, baseDir, {
+      const run = await executeBackup(store, backupBaseDir, {
         trigger: 'manual',
         ...(overrideEvents && overrideEvents.length > 0 ? { overrideEvents } : {}),
       })
-      res.json({ run, ...serializeBackupStatus(store, baseDir) })
+      res.json({ run, ...serializeBackupStatus(store, backupBaseDir) })
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Backup execution failed.' })
     }
@@ -2112,7 +2114,7 @@ export function createApiApp(options: AppOptions = {}): { app: Express; store: M
   app.get('/api/backups/files/:runId/:filename', (req: Request, res: Response) => {
     const runId = String(req.params.runId || '')
     const filename = String(req.params.filename || '')
-    const safePath = resolveSafeBackupFilePath(baseDir, runId, filename)
+    const safePath = resolveSafeBackupFilePath(backupBaseDir, runId, filename)
     if (!safePath || !existsSync(safePath)) {
       res.status(404).json({ error: 'Backup file not found.' })
       return
@@ -2122,15 +2124,15 @@ export function createApiApp(options: AppOptions = {}): { app: Express; store: M
 
   app.delete('/api/backups/history/:runId', (req: Request, res: Response) => {
     const runId = String(req.params.runId || '')
-    if (!deleteBackupRun(store, baseDir, runId)) {
+    if (!deleteBackupRun(store, backupBaseDir, runId)) {
       res.status(404).json({ error: 'Backup record not found.' })
       return
     }
-    res.json(serializeBackupStatus(store, baseDir))
+    res.json(serializeBackupStatus(store, backupBaseDir))
   })
 
   const stopTelegramListener = startTelegramCallbackListener(store)
-  const stopBackupScheduler = startBackupScheduler(store, baseDir)
+  const stopBackupScheduler = startBackupScheduler(store, backupBaseDir)
 
   // Unknown /api/* routes return JSON 404
   app.all('/api/{*splat}', (_req: Request, res: Response) => {

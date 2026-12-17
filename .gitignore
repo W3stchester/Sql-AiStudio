@@ -16,6 +16,10 @@ env/
 node_modules/
 frontend/.vite/
 npm-debug.log*
+bun.lock
+bun.lockb
+yarn.lock
+pnpm-lock.yaml
 
 # ---- Thesis build (keep scripts + figures + .docx/.pdf; ignore temp renders) ----
 docs/thesis/build/pages/
@@ -24,7 +28,17 @@ docs/thesis/build/pages/
 # pre-built dashboard with Python only (no npm build required).
 
 # ---- Runtime state (regenerated at run time) ----
+data/backups/
+data/backup/
+data/*.db
+data/*.db-shm
+data/*.db-wal
+data/*.db-journal
+data/auth.json
+data/.encryption.key
 runtime/*.db
+runtime/*.db-shm
+runtime/*.db-wal
 runtime/*.db-journal
 logs/*.log
 geoip_data/
