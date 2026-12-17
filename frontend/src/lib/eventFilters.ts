@@ -1,0 +1,69 @@
+import type { ScanEvent } from '../types'
+
+export type VerdictFilter = 'all' | 'Normal' | 'Suspicious'
+export type AlertFilter = 'all' | '1' | '0'
+
+export interface EventFilters {
+  verdict: VerdictFilter
+  attackType: string
+  alerted: AlertFilter
+  from: string
+  until: string
+}
+
+export interface EventQuery {
+  verdict?: VerdictFilter
+  attack_type?: string
+  alerted?: '1' | '0'
+  from?: string
+  until?: string
+  search?: string
+}
+
+export const emptyFilters: EventFilters = {
+  verdict: 'all',
+  attackType: '',
+  alerted: 'all',
+  from: '',
+  until: '',
+}
+
+export const attackFamilies = [
+  'Comment Injection', 'Tautology / Auth Bypass', 'Union-based', 'Time-based Blind', 'Error-based',
+  'Stacked Queries', 'Command Execution', 'Schema Enumeration', 'Generic / Obfuscated',
+]
+
+export function localDateTimeToIso(value: string, afterMinute = false): string | undefined {
+  const trimmed = value.trim()
+  if (!trimmed) return undefined
+  const ms = Date.parse(trimmed)
+  if (!Number.isFinite(ms)) return undefined
+  return new Date(ms + (afterMinute ? 60_000 : 0)).toISOString().replace('.000Z', 'Z')
+}
+
+export function eventQuery(filters: EventFilters, search: string): EventQuery {
+  return {
+    verdict: filters.verdict !== 'all' ? filters.verdict : undefined,
+    attack_type: filters.verdict !== 'Normal' ? filters.attackType || undefined : undefined,
+    alerted: filters.alerted !== 'all' ? filters.alerted : undefined,
+    from: localDateTimeToIso(filters.from),
+    until: localDateTimeToIso(filters.until, true),
+    search: search.trim() || undefined,
+  }
+}
+
+export function matchingEvents(events: ScanEvent[], query: EventQuery): ScanEvent[] {
+  const search = query.search?.toLowerCase()
+  const start = query.from ? Date.parse(query.from) : -Infinity
+  const end = query.until ? Date.parse(query.until) : Infinity
+  if (!Object.values(query).some(Boolean)) return events
+  return events.filter((event) => {
+    if (query.verdict && event.verdict !== query.verdict) return false
+    if (query.attack_type && (event.prediction !== 1 || event.attack_type !== query.attack_type)) return false
+    if (query.alerted !== undefined && Number(!!event.alerted) !== Number(query.alerted)) return false
+    const time = Date.parse(event.ts)
+    if (time < start || time >= end) return false
+    return !search || [event.query, event.path, event.source_ip, event.attack_type, event.method, event.verdict, event.log_source, event.log_path]
+      .some((value) => value?.toLowerCase().includes(search))
+  })
+}

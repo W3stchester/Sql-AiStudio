@@ -1,0 +1,5 @@
+{
+  "name": "SQL-Sniffer — SQL Injection IDS",
+  "description": "ML-powered SQL injection intrusion detection dashboard.",
+  "requestFramePermissions": []
+}

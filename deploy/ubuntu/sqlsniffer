@@ -1,0 +1,1107 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+readonly name=sqlsniffer
+readonly unit=sqlsniffer.service
+readonly app=/opt/sqlsniffer
+readonly state=/var/lib/sqlsniffer
+readonly config=/etc/sqlsniffer
+readonly cli=/usr/local/bin/sqlsniffer
+readonly service=/etc/systemd/system/sqlsniffer.service
+readonly auth_file="$state/data/auth.json"
+readonly nginx_site="/etc/nginx/sites-available/sqlsniffer"
+readonly nginx_enabled="/etc/nginx/sites-enabled/sqlsniffer"
+readonly nginx_ratelimit="/etc/nginx/conf.d/sqlsniffer-ratelimit.conf"
+readonly fail2ban_filter="/etc/fail2ban/filter.d/sqlsniffer-auth.conf"
+readonly fail2ban_jail="/etc/fail2ban/jail.d/sqlsniffer-auth.conf"
+
+usage() {
+    cat <<'EOF'
+Usage: sqlsniffer COMMAND [ARGUMENTS]
+
+  install [SOURCE] [OPTS]  Interactive 3x-ui-style install with SSL, account & Superadmin token (root)
+  upgrade [SOURCE]         Update from a local project copy, keeping data, users & settings (root)
+  menu                     Interactive management menu (like x-ui) (root)
+  user list                List all panel accounts and show the active Superadmin (root)
+  user add [USERNAME]      Create a new read-only Viewer account (root)
+  user passwd [USERNAME]   Reset an account password and revoke its active sessions (root)
+  user delete [USERNAME]   Delete a non-Superadmin account (root)
+  token rotate [--yes]     Burn the Superadmin token, demote current Superadmin, print new token once (root)
+  ssl DOMAIN [EMAIL]       Configure Nginx reverse proxy & Let's Encrypt HTTPS certificate (root)
+  fail2ban status|unban    Check Fail2ban login brute-force jail or unban an IP address (root)
+  discover-logs            Detect installed web servers (Nginx, Apache, Caddy, etc.) & log paths
+  grant-log-access         Re-apply read permissions / ACLs for the sqlsniffer user on web logs (root)
+  start | stop             Start or stop the daemon (root)
+  restart                  Apply settings and restart the daemon (root)
+  status                   Show the systemd service status
+  enable | disable         Enable or disable startup at boot (root)
+  logs [-f] [-n COUNT]     Show recent service logs (use -f to follow)
+  health [URL]             Check the dashboard API (default: http://127.0.0.1:3000)
+  paths                    Show service, settings, auth and storage paths
+  uninstall                Remove the installation and daemon; keep settings and data (root)
+  help                     Show this message
+
+Install options (optional — interactive prompts are used when omitted on a TTY):
+  --non-interactive        Skip interactive prompts and use flags/defaults
+  --domain DOMAIN          Configure Nginx reverse proxy + Let's Encrypt HTTPS for DOMAIN
+  --email EMAIL            Contact email for Let's Encrypt SSL certificate
+  --port PORT              Internal or public panel port (default: 3000)
+  --username USER          Initial account username (default: admin)
+  --password PASS          Initial account password (leave empty to auto-generate)
+  --fail2ban yes|no        Install (if missing) & configure Fail2ban login brute-force ban (default: yes)
+  --ufw yes|no             Configure existing UFW firewall rules (optional, only if UFW is installed)
+
+First install from the project root:
+  sudo bash deploy/ubuntu/sqlsniffer install
+EOF
+}
+
+fail() {
+    printf 'sqlsniffer: ERROR: %s\n' "$*" >&2
+    exit 1
+}
+
+info() {
+    printf 'sqlsniffer: %s\n' "$*"
+}
+
+warn() {
+    printf 'sqlsniffer: WARNING: %s\n' "$*" >&2
+}
+
+require_root() {
+    if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
+        fail "Root privileges are required for this command. Re-run with sudo: sudo bash $0 ${ORIGINAL_ARGS[*]:-install}"
+    fi
+}
+
+require_systemd() {
+    command -v systemctl >/dev/null && [[ -d /run/systemd/system ]] ||
+        fail "A running systemd instance is required."
+}
+
+lock_install() {
+    exec 9>/run/sqlsniffer-install.lock
+    flock -n 9 || fail "Another install or uninstall is already running."
+}
+
+validate_domain() {
+    local d=$1
+    [[ $d =~ ^([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$ ]]
+}
+
+validate_email() {
+    local e=$1
+    [[ $e =~ ^[a-zA-Z0-9._%+-]+@([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$ ]]
+}
+
+validate_port() {
+    local p=$1
+    [[ $p =~ ^[0-9]{1,5}$ ]] && (( p >= 1 && p <= 65535 ))
+}
+
+validate_username() {
+    local u=$1
+    [[ $u =~ ^[a-zA-Z0-9._-]{3,32}$ ]]
+}
+
+validate_ip_address() {
+    local ip=$1
+    [[ $ip =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ || $ip =~ ^[0-9a-fA-F:]+$ ]]
+}
+
+get_configured_port() {
+    local p="3000"
+    if [[ -r $config/sqlsniffer.env ]]; then
+        local found
+        found="$(sed -n 's/^PORT=//p' "$config/sqlsniffer.env" | tail -n 1 | tr -d '\r')"
+        if [[ -n $found ]] && validate_port "$found"; then
+            p="$found"
+        fi
+    fi
+    printf '%s' "$p"
+}
+
+run_auth_cli() {
+    local release_dir="$app/current"
+    [[ -f $release_dir/server/authCli.ts ]] || fail "SQL-Sniffer is not installed at $release_dir."
+    local tsx_bin="$release_dir/node_modules/.bin/tsx"
+    [[ -x $tsx_bin ]] || fail "tsx runtime not found at $tsx_bin."
+    local cli_password="${SQL_SNIFFER_CLI_PASSWORD:-}"
+    runuser -u "$name" -- env SQL_SNIFFER_CLI_PASSWORD="$cli_password" "$tsx_bin" "$release_dir/server/authCli.ts" "$@" --file "$auth_file"
+}
+
+service_logs() {
+    local follow=false count=100
+    while (( $# )); do
+        case "$1" in
+            -f) follow=true; shift ;;
+            -n)
+                [[ ${2:-} =~ ^[1-9][0-9]{0,5}$ ]] || fail "Choose a positive line count after -n."
+                count=$2; shift 2 ;;
+            *) fail "Usage: sqlsniffer logs [-f] [-n COUNT]" ;;
+        esac
+    done
+    require_systemd
+    if [[ $follow == true ]]; then
+        journalctl -u "$unit" -n "$count" -f
+    else
+        journalctl -u "$unit" -n "$count" --no-pager
+    fi
+}
+
+require_ubuntu() {
+    [[ -r /etc/os-release ]] || fail "Cannot identify this operating system."
+    local os_id
+    os_id="$(sed -n 's/^ID=//p' /etc/os-release | tr -d '"')"
+    [[ $os_id == ubuntu ]] ||
+        fail "Use this installer on Ubuntu Linux (detected: ${os_id:-unknown})."
+}
+
+ensure_node22() {
+    local need_node=false
+    if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then
+        need_node=true
+    else
+        local major
+        major="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)"
+        if (( major < 20 )); then
+            need_node=true
+        fi
+    fi
+
+    if [[ $need_node == true ]]; then
+        info "Installing Node.js 22 LTS and system prerequisites..."
+        apt-get update
+        apt-get install -y --no-install-recommends ca-certificates curl gnupg acl
+        install -d -m 0755 /etc/apt/keyrings
+        curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
+            | gpg --dearmor --yes -o /etc/apt/keyrings/nodesource.gpg
+        printf 'deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main\n' \
+            > /etc/apt/sources.list.d/nodesource.list
+        apt-get update
+        apt-get install -y --no-install-recommends nodejs
+    else
+        if ! command -v setfacl >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
+            apt-get update
+            apt-get install -y --no-install-recommends ca-certificates curl acl
+        fi
+    fi
+}
+
+require_managed_path() {
+    [[ ! -L $app && ! -L $state && ! -L $config &&
+       ! -L $app/releases && ! -L $app/.managed-install && ! -L $config/sqlsniffer.env &&
+       ! -L $app/current.new ]] ||
+        fail "An installation directory is a symbolic link."
+    if [[ -e $app && ! -f $app/.managed-install ]] ||
+       [[ ! -f $app/.managed-install && ( -e $cli || -L $cli || -e $service || -L $service ) ]]; then
+        fail "Installation paths already exist and are not managed by this installer."
+    fi
+}
+
+check_source() {
+    local source_path=$1 required
+    for required in package.json server.ts server/app.ts server/auth.ts server/authCli.ts ml/artifacts/metrics.json \
+        deploy/ubuntu/sqlsniffer deploy/ubuntu/sqlsniffer.service; do
+        [[ -f $source_path/$required ]] || fail "Missing $required in $source_path. Run from the SQL-Sniffer project root."
+    done
+    [[ -d $source_path/frontend ]] || fail "Missing frontend directory in $source_path."
+    [[ $source_path != "$app" && $source_path != "$app/"* ]] ||
+        fail "Use a project copy outside $app."
+}
+
+# Discover installed web servers & extract actual access log paths safely (no eval).
+discover_web_logs() {
+    local -A seen=()
+    local -a results=()
+
+    add_log() {
+        local candidate=$1
+        [[ -n $candidate && $candidate == /* ]] || return 0
+        [[ $candidate != *".."* && $candidate != *'$'* && $candidate != *" "* ]] || return 0
+        case "$candidate" in
+            /dev/*|/proc/*|/sys/*|off|none|syslog:*) return 0 ;;
+        esac
+        if [[ -z ${seen[$candidate]:-} ]]; then
+            seen[$candidate]=1
+            results+=("$candidate")
+        fi
+    }
+
+    if command -v nginx >/dev/null 2>&1 || [[ -d /etc/nginx || -d /var/log/nginx ]]; then
+        if [[ -d /etc/nginx ]]; then
+            while IFS= read -r path; do
+                add_log "$path"
+            done < <(grep -rnIE '^[[:space:]]*access_log[[:space:]]+/' /etc/nginx 2>/dev/null \
+                | sed -E 's/^[^:]+:[0-9]+:[[:space:]]*access_log[[:space:]]+([^[:space:];]+).*/\1/' || true)
+        fi
+        for f in /var/log/nginx/*access*.log /var/log/openresty/*access*.log; do
+            [[ -f $f ]] && add_log "$f"
+        done
+    fi
+
+    if command -v apache2 >/dev/null 2>&1 || command -v httpd >/dev/null 2>&1 || [[ -d /etc/apache2 || -d /etc/httpd || -d /var/log/apache2 || -d /var/log/httpd ]]; then
+        local apache_log_dir="/var/log/apache2"
+        [[ -d /var/log/httpd && ! -d /var/log/apache2 ]] && apache_log_dir="/var/log/httpd"
+        for cfg_dir in /etc/apache2 /etc/httpd; do
+            [[ -d $cfg_dir ]] || continue
+            while IFS= read -r raw_path; do
+                raw_path="${raw_path//\$\{APACHE_LOG_DIR\}/$apache_log_dir}"
+                raw_path="${raw_path//\"/}"
+                add_log "$raw_path"
+            done < <(grep -rnIE '^[[:space:]]*CustomLog[[:space:]]+' "$cfg_dir" 2>/dev/null \
+                | sed -E 's/^[^:]+:[0-9]+:[[:space:]]*CustomLog[[:space:]]+([^[:space:]]+).*/\1/' || true)
+        done
+        for f in /var/log/apache2/*access*.log /var/log/httpd/*access*log*; do
+            [[ -f $f ]] && add_log "$f"
+        done
+    fi
+
+    if command -v caddy >/dev/null 2>&1 || [[ -f /etc/caddy/Caddyfile || -d /var/log/caddy ]]; then
+        if [[ -f /etc/caddy/Caddyfile ]]; then
+            while IFS= read -r path; do
+                add_log "$path"
+            done < <(grep -nIE 'output[[:space:]]+file[[:space:]]+/' /etc/caddy/Caddyfile 2>/dev/null \
+                | sed -E 's/.*output[[:space:]]+file[[:space:]]+([^[:space:]]+).*/\1/' || true)
+        fi
+        for f in /var/log/caddy/*.log; do
+            [[ -f $f ]] && add_log "$f"
+        done
+    fi
+
+    if command -v lighttpd >/dev/null 2>&1 || [[ -d /etc/lighttpd || -d /var/log/lighttpd ]]; then
+        if [[ -d /etc/lighttpd ]]; then
+            while IFS= read -r path; do
+                add_log "$path"
+            done < <(grep -rnIE 'accesslog\.filename[[:space:]]*=' /etc/lighttpd 2>/dev/null \
+                | sed -E 's/.*=[[:space:]]*"([^"]+)".*/\1/' || true)
+        fi
+        for f in /var/log/lighttpd/*access*.log; do
+            [[ -f $f ]] && add_log "$f"
+        done
+    fi
+
+    if command -v haproxy >/dev/null 2>&1 || [[ -d /var/log/haproxy || -f /var/log/haproxy.log ]]; then
+        for f in /var/log/haproxy.log /var/log/haproxy/*.log; do
+            [[ -f $f ]] && add_log "$f"
+        done
+    fi
+
+    printf '%s\n' "${results[@]:-}" | sed '/^$/d'
+}
+
+grant_service_user_permissions() {
+    local -a discovered=("$@")
+    local grp
+    for grp in adm www-data nginx apache caddy lighttpd haproxy; do
+        if getent group "$grp" >/dev/null 2>&1; then
+            usermod -a -G "$grp" "$name" 2>/dev/null || true
+        fi
+    done
+
+    if command -v setfacl >/dev/null 2>&1; then
+        local dir
+        for dir in /etc/nginx /etc/apache2 /etc/httpd /etc/caddy /etc/lighttpd /etc/haproxy; do
+            if [[ -d $dir ]]; then
+                setfacl -R -m "u:${name}:rX" "$dir" 2>/dev/null || true
+            fi
+        done
+
+        for dir in /var/log/nginx /var/log/apache2 /var/log/httpd /var/log/caddy /var/log/lighttpd /var/log/openresty /var/log/haproxy; do
+            if [[ -d $dir ]]; then
+                setfacl -m "u:${name}:rX" "$dir" 2>/dev/null || true
+                setfacl -d -m "u:${name}:rX" "$dir" 2>/dev/null || true
+                setfacl -R -m "u:${name}:rX" "$dir" 2>/dev/null || true
+            fi
+        done
+
+        local log_file parent_dir
+        for log_file in "${discovered[@]}"; do
+            [[ -n $log_file ]] || continue
+            parent_dir="$(dirname -- "$log_file")"
+            if [[ -d $parent_dir ]]; then
+                setfacl -m "u:${name}:rX" "$parent_dir" 2>/dev/null || true
+                setfacl -d -m "u:${name}:rX" "$parent_dir" 2>/dev/null || true
+            fi
+            if [[ -f $log_file && ! -L $log_file ]]; then
+                setfacl -m "u:${name}:r" "$log_file" 2>/dev/null || true
+            fi
+        done
+    fi
+}
+
+upsert_env_var() {
+    local env_file=$1 key=$2 value=$3
+    local env_dir tmp
+    env_dir="$(dirname -- "$env_file")"
+    tmp="$(umask 027; mktemp "$env_dir/.sqlsniffer.env.XXXXXX")"
+    if [[ -f $env_file ]]; then
+        grep -v "^${key}=" "$env_file" > "$tmp" || true
+    fi
+    printf '%s=%s\n' "$key" "$value" >> "$tmp"
+    chmod 0640 "$tmp"
+    chown root:"$name" "$tmp"
+    mv -f "$tmp" "$env_file"
+}
+
+switch_release() {
+    ln -s -- "$1" "$app/current.new"
+    mv -Tf -- "$app/current.new" "$app/current"
+}
+
+configure_nginx_ssl() {
+    local domain=$1 email=$2 port=$3
+    validate_domain "$domain" || fail "Invalid domain name: $domain"
+    if [[ -n $email ]]; then
+        validate_email "$email" || fail "Invalid email address: $email"
+    fi
+    validate_port "$port" || fail "Invalid backend port: $port"
+
+    info "Installing Nginx and Certbot (Let's Encrypt)..."
+    apt-get update
+    apt-get install -y --no-install-recommends nginx certbot python3-certbot-nginx
+
+    cat > "$nginx_ratelimit" <<'EOF'
+limit_req_zone $binary_remote_addr zone=sqlsniffer_auth:10m rate=10r/m;
+EOF
+
+    cat > "$nginx_site" <<EOF
+server {
+    listen 80;
+    listen [::]:80;
+    server_name ${domain};
+
+    server_tokens off;
+    client_max_body_size 2048m;
+
+    location /api/auth/login {
+        limit_req zone=sqlsniffer_auth burst=10 nodelay;
+        proxy_pass http://127.0.0.1:${port};
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_set_header X-Forwarded-Host \$host;
+    }
+
+    location / {
+        proxy_pass http://127.0.0.1:${port};
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_set_header X-Forwarded-Host \$host;
+        proxy_read_timeout 300s;
+        proxy_send_timeout 300s;
+    }
+}
+EOF
+
+    ln -sfn "$nginx_site" "$nginx_enabled"
+    nginx -t || fail "Nginx configuration test failed."
+    systemctl enable nginx >/dev/null 2>&1 || true
+    systemctl reload nginx || systemctl restart nginx
+
+    # Lock backend strictly to localhost behind Nginx and enable trust proxy
+    if [[ -f $config/sqlsniffer.env ]]; then
+        upsert_env_var "$config/sqlsniffer.env" "HOST" "127.0.0.1"
+        upsert_env_var "$config/sqlsniffer.env" "PORT" "$port"
+        upsert_env_var "$config/sqlsniffer.env" "TRUST_PROXY" "1"
+    fi
+
+    info "Requesting Let's Encrypt TLS certificate for ${domain}..."
+    local -a certbot_args=(--nginx --non-interactive --agree-tos --redirect -d "$domain")
+    if [[ -n $email ]]; then
+        certbot_args+=(-m "$email")
+    else
+        certbot_args+=(--register-unsafely-without-email)
+    fi
+
+    if certbot "${certbot_args[@]}"; then
+        systemctl enable certbot.timer >/dev/null 2>&1 || true
+        systemctl start certbot.timer >/dev/null 2>&1 || true
+        info "HTTPS certificate issued and auto-renewal enabled for https://${domain}"
+        return 0
+    else
+        warn "Certbot could not issue a certificate yet (verify DNS A/AAAA record for ${domain} points to this server and ports 80/443 are open)."
+        warn "Nginx HTTP proxy is configured; re-run anytime: sudo sqlsniffer ssl ${domain} ${email}"
+        return 1
+    fi
+}
+
+configure_fail2ban() {
+    local port=$1
+    validate_port "$port" || fail "Invalid backend port for Fail2ban: $port"
+
+    if ! command -v fail2ban-client >/dev/null 2>&1; then
+        info "Installing Fail2ban (login brute-force IP ban protection)..."
+        apt-get update
+        apt-get install -y --no-install-recommends fail2ban python3-systemd
+    else
+        info "Fail2ban is already installed; configuring SQL-Sniffer login brute-force jail..."
+        if ! python3 -c 'import systemd.journal' >/dev/null 2>&1; then
+            apt-get update
+            apt-get install -y --no-install-recommends python3-systemd
+        fi
+    fi
+
+    install -d -m 0755 /etc/fail2ban/filter.d /etc/fail2ban/jail.d
+
+    cat > "$fail2ban_filter" <<'EOF'
+# SQL-Sniffer authentication brute-force filter (managed by sqlsniffer)
+[Definition]
+failregex = ^.*\[sqlsniffer-auth\] (?:LOGIN_FAILED|SUPERADMIN_TOKEN_FAILED) ip=<HOST>\b.*$
+ignoreregex =
+EOF
+
+    cat > "$fail2ban_jail" <<EOF
+# SQL-Sniffer login brute-force protection (managed by sqlsniffer)
+[sqlsniffer-auth]
+enabled = true
+backend = systemd
+journalmatch = _SYSTEMD_UNIT=${unit}
+filter = sqlsniffer-auth
+port = http,https,${port}
+maxretry = 5
+findtime = 10m
+bantime = 1h
+bantime.increment = true
+bantime.factor = 2
+bantime.maxtime = 24h
+EOF
+
+    chmod 0644 "$fail2ban_filter" "$fail2ban_jail"
+    systemctl enable --now fail2ban >/dev/null 2>&1 || true
+    if fail2ban-client ping >/dev/null 2>&1; then
+        fail2ban-client reload sqlsniffer-auth >/dev/null 2>&1 || systemctl restart fail2ban
+    else
+        systemctl restart fail2ban
+    fi
+    info "Fail2ban jail 'sqlsniffer-auth' active (bans brute-force IPs after 5 failed attempts in 10m; 1h escalating up to 24h)."
+}
+
+configure_ufw_firewall() {
+    local domain_mode=$1 port=$2
+    if ! command -v ufw >/dev/null 2>&1; then
+        return 0
+    fi
+    ufw allow OpenSSH >/dev/null 2>&1 || true
+    if [[ $domain_mode == true ]]; then
+        ufw allow 80/tcp >/dev/null 2>&1 || true
+        ufw allow 443/tcp >/dev/null 2>&1 || true
+        info "Configured UFW to allow OpenSSH, HTTP (80), and HTTPS (443)."
+    else
+        ufw allow "${port}/tcp" >/dev/null 2>&1 || true
+        info "Configured UFW to allow OpenSSH and panel port ${port}/tcp."
+    fi
+}
+
+detect_public_ip() {
+    local ip=""
+    ip="$(curl -4 -fsS --max-time 4 https://api.ipify.org 2>/dev/null || true)"
+    if [[ -z $ip ]]; then
+        ip="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+    fi
+    printf '%s' "${ip:-127.0.0.1}"
+}
+
+install_app() (
+    require_root
+    require_ubuntu
+    require_systemd
+    lock_install
+
+    local is_upgrade=$1
+    shift
+
+    local source_arg=""
+    local interactive=true
+    local domain=""
+    local ssl_email=""
+    local panel_port=""
+    local init_username=""
+    local init_password=""
+    local fail2ban_choice=""
+    local ufw_choice=""
+
+    while (( $# )); do
+        case "$1" in
+            --non-interactive) interactive=false; shift ;;
+            --domain) domain=${2:-}; shift 2 ;;
+            --email) ssl_email=${2:-}; shift 2 ;;
+            --port) panel_port=${2:-}; shift 2 ;;
+            --username) init_username=${2:-}; shift 2 ;;
+            --password) init_password=${2:-}; shift 2 ;;
+            --fail2ban) fail2ban_choice=${2:-}; shift 2 ;;
+            --ufw) ufw_choice=${2:-}; shift 2 ;;
+            -*) fail "Unknown option '$1'. Run sqlsniffer help." ;;
+            *)
+                [[ -z $source_arg ]] || fail "Unexpected argument '$1'."
+                source_arg=$1
+                shift ;;
+        esac
+    done
+
+    if [[ ! -t 0 ]]; then
+        interactive=false
+    fi
+
+    local source_path release previous='' committed=false
+    source_path="$(cd -- "${source_arg:-$PWD}" && pwd -P)" || fail "Project directory does not exist."
+    check_source "$source_path"
+    require_managed_path
+
+    # Interactive 3x-ui-style setup wizard on fresh install
+    if [[ $is_upgrade == false && $interactive == true ]]; then
+        printf '\n==================================================================\n'
+        printf '  SQL-Sniffer Interactive Deployment Wizard\n'
+        printf '==================================================================\n\n'
+
+        if [[ -z $domain ]]; then
+            local want_ssl=""
+            read -r -p "Configure a public domain with automatic HTTPS (Nginx + Let's Encrypt)? [y/N]: " want_ssl
+            if [[ $want_ssl =~ ^[Yy]$ ]]; then
+                while true; do
+                    read -r -p "Enter your domain (e.g. sniffer.example.com): " domain
+                    domain="${domain// /}"
+                    if validate_domain "$domain"; then
+                        break
+                    fi
+                    printf '  Invalid domain format. Try again.\n'
+                done
+                while true; do
+                    read -r -p "Enter email for Let's Encrypt SSL notifications: " ssl_email
+                    ssl_email="${ssl_email// /}"
+                    if [[ -z $ssl_email ]] || validate_email "$ssl_email"; then
+                        break
+                    fi
+                    printf '  Invalid email address. Try again (or leave blank).\n'
+                done
+            fi
+        fi
+
+        if [[ -z $panel_port ]]; then
+            while true; do
+                read -r -p "Panel listen port [3000]: " panel_port
+                panel_port="${panel_port:-3000}"
+                if validate_port "$panel_port"; then
+                    break
+                fi
+                printf '  Port must be between 1 and 65535.\n'
+            done
+        fi
+
+        if [[ ! -f $auth_file ]]; then
+            if [[ -z $init_username ]]; then
+                while true; do
+                    read -r -p "Initial Web UI username [admin]: " init_username
+                    init_username="${init_username:-admin}"
+                    if validate_username "$init_username"; then
+                        break
+                    fi
+                    printf '  Username must be 3–32 chars (letters, numbers, . _ -).\n'
+                done
+            fi
+            if [[ -z $init_password ]]; then
+                while true; do
+                    read -r -s -p "Initial password (leave blank to auto-generate strong password): " init_password
+                    printf '\n'
+                    if [[ -z $init_password || ${#init_password} -ge 8 ]]; then
+                        break
+                    fi
+                    printf '  Password must be at least 8 characters.\n'
+                done
+            fi
+        fi
+
+        if [[ -z $fail2ban_choice ]]; then
+            local f2b_ans=""
+            read -r -p "Enable Fail2ban brute-force IP ban for failed Web UI logins? [Y/n]: " f2b_ans
+            [[ $f2b_ans =~ ^[Nn]$ ]] && fail2ban_choice="no" || fail2ban_choice="yes"
+        fi
+
+        if [[ -z $ufw_choice ]] && command -v ufw >/dev/null 2>&1; then
+            local ans=""
+            read -r -p "Configure existing UFW firewall rules for SQL-Sniffer? [y/N]: " ans
+            [[ $ans =~ ^[Yy]$ ]] && ufw_choice="yes" || ufw_choice="no"
+        fi
+        printf '\n'
+    fi
+
+    if [[ -z $fail2ban_choice ]]; then
+        if [[ $is_upgrade == false || -f $fail2ban_jail ]]; then
+            fail2ban_choice="yes"
+        else
+            fail2ban_choice="no"
+        fi
+    fi
+    [[ $fail2ban_choice == "yes" || $fail2ban_choice == "no" ]] || fail "Invalid --fail2ban value '$fail2ban_choice' (use yes or no)."
+
+    panel_port="${panel_port:-$(get_configured_port)}"
+    validate_port "$panel_port" || fail "Invalid panel port: $panel_port"
+    if [[ -n $domain ]]; then
+        validate_domain "$domain" || fail "Invalid domain: $domain"
+    fi
+    if [[ -n $ssl_email ]]; then
+        validate_email "$ssl_email" || fail "Invalid email: $ssl_email"
+    fi
+    if [[ -n $init_username ]]; then
+        validate_username "$init_username" || fail "Invalid username: $init_username"
+    fi
+    if [[ -n $init_password && ${#init_password} -lt 8 ]]; then
+        fail "Password must be at least 8 characters."
+    fi
+
+    ensure_node22
+
+    if ! id "$name" >/dev/null 2>&1; then
+        useradd --system --user-group --home-dir "$state" --shell /usr/sbin/nologin "$name"
+        info "Created dedicated service user '$name'."
+    fi
+    [[ "$(getent passwd "$name" | cut -d: -f6-7)" == "$state:/usr/sbin/nologin" && "$(id -u "$name")" -ne 0 ]] ||
+        fail "The existing $name account is not the expected service user ($state:/usr/sbin/nologin)."
+
+    install -d -m 0755 -o root -g root -- "$app" "$app/releases"
+    install -m 0600 -o root -g root -- /dev/null "$app/.managed-install"
+    install -d -m 0750 -o "$name" -g "$name" -- "$state"
+    runuser -u "$name" -- mkdir -p -m 0750 -- "$state/logs" "$state/data" "$state/data/backups"
+    install -d -m 0750 -o root -g "$name" -- "$config"
+
+    mapfile -t discovered_logs < <(discover_web_logs)
+    grant_service_user_permissions "${discovered_logs[@]:-}"
+
+    local joined_sources=""
+    if (( ${#discovered_logs[@]} > 0 )); then
+        joined_sources="$(IFS=:; echo "${discovered_logs[*]}")"
+        info "Discovered ${#discovered_logs[@]} web-server log path(s):"
+        local lp
+        for lp in "${discovered_logs[@]}"; do
+            printf '  • %s\n' "$lp"
+        done
+    else
+        info "No existing Nginx/Apache/Caddy access logs detected yet; live auto-discovery remains enabled."
+    fi
+
+    local bind_host="0.0.0.0"
+    local trust_proxy="false"
+    if [[ -n $domain ]]; then
+        bind_host="127.0.0.1"
+        trust_proxy="1"
+    fi
+
+    if [[ ! -e $config/sqlsniffer.env && ! -L $config/sqlsniffer.env ]]; then
+        (umask 027; set -o noclobber
+            cat <<EOF > "$config/sqlsniffer.env"
+NODE_ENV=production
+HOST=${bind_host}
+PORT=${panel_port}
+TRUST_PROXY=${trust_proxy}
+ALERTS_ENABLED=false
+ACCESS_LOG_PATH=$state/logs/access.log
+SQL_SNIFFER_AUTH_PATH=$auth_file
+EOF
+        )
+        chown root:"$name" "$config/sqlsniffer.env"
+        chmod 0640 "$config/sqlsniffer.env"
+    else
+        upsert_env_var "$config/sqlsniffer.env" "SQL_SNIFFER_AUTH_PATH" "$auth_file"
+        if [[ $is_upgrade == false ]]; then
+            upsert_env_var "$config/sqlsniffer.env" "HOST" "$bind_host"
+            upsert_env_var "$config/sqlsniffer.env" "PORT" "$panel_port"
+            upsert_env_var "$config/sqlsniffer.env" "TRUST_PROXY" "$trust_proxy"
+        fi
+    fi
+    if [[ -n $joined_sources ]]; then
+        upsert_env_var "$config/sqlsniffer.env" "SQL_SNIFFER_LOG_SOURCES" "$joined_sources"
+    fi
+
+    # Stage new release
+    release="$(mktemp -d "$app/releases/release.XXXXXXXX")"
+    cleanup() {
+        if [[ $committed == false && "$(readlink -- "$app/current" || true)" != "$release" ]]; then
+            [[ $release == "$app/releases/release."* && ! -L $release ]] && rm -rf -- "$release"
+        fi
+    }
+    trap cleanup EXIT
+    chmod 0755 -- "$release"
+
+    install -d -- "$release/server" "$release/frontend" "$release/ml" "$release/deploy/ubuntu"
+    cp -R -- "$source_path/server/." "$release/server/"
+    cp -R -- "$source_path/frontend/." "$release/frontend/"
+    cp -R -- "$source_path/ml/artifacts" "$release/ml/"
+    install -m 0644 -- "$source_path/package.json" "$source_path/server.ts" "$source_path/tsconfig.server.json" "$release/"
+    [[ -f $source_path/package-lock.json ]] && install -m 0644 -- "$source_path/package-lock.json" "$release/"
+    install -m 0755 -- "$source_path/deploy/ubuntu/sqlsniffer" "$release/deploy/ubuntu/sqlsniffer"
+    install -m 0644 -- "$source_path/deploy/ubuntu/sqlsniffer.service" "$release/deploy/ubuntu/sqlsniffer.service"
+
+    ln -s -- "$state/logs" "$release/logs"
+    ln -s -- "$state/data" "$release/data"
+
+    info "Installing Node.js dependencies and building frontend..."
+    (cd -- "$release" && npm install --no-audit --no-fund && npm run build)
+
+    chown -R root:root "$release"
+    chmod -R a+rX "$release"
+
+    if [[ -L $app/current ]]; then
+        previous="$(readlink -- "$app/current")"
+    elif [[ -e $app/current ]]; then
+        fail "Unexpected file at $app/current."
+    fi
+
+    install -m 0755 -- "$source_path/deploy/ubuntu/sqlsniffer" "$cli"
+    install -m 0644 -- "$source_path/deploy/ubuntu/sqlsniffer.service" "$service"
+    systemctl daemon-reload
+    switch_release "$release"
+
+    # Initialize auth credentials BEFORE starting the service so the public server starts locked down
+    local auth_init_json=""
+    local created_user="" created_pass="" created_token=""
+    if [[ ! -f $auth_file ]]; then
+        info "Initializing authentication store and one-time Superadmin token..."
+        local eff_user="${init_username:-admin}"
+        auth_init_json="$(SQL_SNIFFER_CLI_PASSWORD="$init_password" run_auth_cli init --username "$eff_user" --json)"
+        created_user="$(node -e 'const d = JSON.parse(process.argv[1]); process.stdout.write(d.username || "");' "$auth_init_json")"
+        created_pass="$(node -e 'const d = JSON.parse(process.argv[1]); process.stdout.write(d.password || "");' "$auth_init_json")"
+        created_token="$(node -e 'const d = JSON.parse(process.argv[1]); process.stdout.write(d.superadminToken || "");' "$auth_init_json")"
+        chmod 0600 "$auth_file" 2>/dev/null || true
+    fi
+
+    if ! systemctl restart "$unit"; then
+        if [[ -n $previous ]]; then
+            switch_release "$previous"
+            systemctl restart "$unit" || true
+        else
+            rm -f -- "$app/current"
+        fi
+        fail "The daemon could not start. Inspect it with: sudo sqlsniffer logs"
+    fi
+
+    committed=true
+    systemctl enable "$unit"
+
+    local ssl_ok=false
+    if [[ -n $domain ]]; then
+        if configure_nginx_ssl "$domain" "$ssl_email" "$panel_port"; then
+            ssl_ok=true
+        fi
+        # Re-grant permissions so sqlsniffer can monitor newly installed Nginx logs too
+        mapfile -t discovered_logs < <(discover_web_logs)
+        grant_service_user_permissions "${discovered_logs[@]:-}"
+        systemctl restart "$unit"
+    fi
+
+    local fail2ban_active=false
+    if [[ $fail2ban_choice == "yes" ]]; then
+        if configure_fail2ban "$panel_port"; then
+            fail2ban_active=true
+        else
+            warn "Fail2ban setup encountered an error; re-run anytime with: sudo sqlsniffer fail2ban setup"
+        fi
+    fi
+
+    if [[ $ufw_choice == "yes" ]]; then
+        configure_ufw_firewall "$( [[ -n $domain ]] && echo true || echo false )" "$panel_port"
+    fi
+
+    local panel_url
+    if [[ -n $domain ]]; then
+        if [[ $ssl_ok == true ]]; then
+            panel_url="https://${domain}"
+        else
+            panel_url="http://${domain}"
+        fi
+    else
+        panel_url="http://$(detect_public_ip):${panel_port}"
+    fi
+
+    printf '\n==================================================================\n'
+    printf '  SQL-Sniffer %s Complete\n' "$( [[ $is_upgrade == true ]] && echo 'Upgrade' || echo 'Installation' )"
+    printf '==================================================================\n'
+    printf '  Panel URL        : %s\n' "$panel_url"
+    if [[ $fail2ban_active == true ]]; then
+        printf '  Brute-Force Ban  : Fail2ban active (sqlsniffer-auth jail)\n'
+    fi
+    if [[ -n $created_user ]]; then
+        printf '  Username         : %s\n' "$created_user"
+        printf '  Password         : %s\n' "$created_pass"
+        printf '  Superadmin Token : %s\n' "$created_token"
+        printf -- '------------------------------------------------------------------\n'
+        printf '  IMPORTANT: The Superadmin Token above is shown ONLY ONCE.\n'
+        printf '  Save it securely! Standard accounts can only run Query/Batch Scan\n'
+        printf '  and download browser reports. Enter the Superadmin Token in the Web\n'
+        printf '  UI to unlock full admin controls (strictly 1 Superadmin at a time).\n'
+    else
+        printf '  Auth Store       : %s (existing accounts preserved)\n' "$auth_file"
+    fi
+    printf -- '------------------------------------------------------------------\n'
+    printf '  Manage anytime   : sudo sqlsniffer menu\n'
+    printf '  Rotate token     : sudo sqlsniffer token rotate\n'
+    printf '  Add user         : sudo sqlsniffer user add <username>\n'
+    printf '  Fail2ban status  : sudo sqlsniffer fail2ban status\n'
+    printf '==================================================================\n\n'
+)
+
+cli_user_command() {
+    require_root
+    local sub=${1:-}
+    shift || true
+    case "$sub" in
+        list)
+            run_auth_cli user-list ;;
+        add)
+            local uname=${1:-}
+            if [[ -z $uname ]]; then
+                read -r -p "New username: " uname
+            fi
+            validate_username "$uname" || fail "Invalid username (3–32 chars: letters, numbers, . _ -)."
+            local upass=""
+            if [[ -t 0 ]]; then
+                read -r -s -p "Password (leave blank to auto-generate): " upass
+                printf '\n'
+            fi
+            local out
+            out="$(SQL_SNIFFER_CLI_PASSWORD="$upass" run_auth_cli user-add --username "$uname" --json)"
+            local gen_pass
+            gen_pass="$(node -e 'const d = JSON.parse(process.argv[1]); process.stdout.write(d.password || "");' "$out")"
+            printf 'Created Viewer account "%s".\n' "$uname"
+            if [[ -z $upass && -n $gen_pass ]]; then
+                printf 'Generated password: %s\n' "$gen_pass"
+            fi ;;
+        passwd)
+            local uname=${1:-}
+            if [[ -z $uname ]]; then
+                read -r -p "Username to update: " uname
+            fi
+            validate_username "$uname" || fail "Invalid username."
+            local p1="" p2=""
+            read -r -s -p "New password (min 8 chars): " p1
+            printf '\n'
+            read -r -s -p "Confirm new password: " p2
+            printf '\n'
+            [[ $p1 == "$p2" ]] || fail "Passwords do not match."
+            (( ${#p1} >= 8 )) || fail "Password must be at least 8 characters."
+            SQL_SNIFFER_CLI_PASSWORD="$p1" run_auth_cli user-passwd --username "$uname" ;;
+        delete)
+            local uname=${1:-}
+            if [[ -z $uname ]]; then
+                read -r -p "Username to delete: " uname
+            fi
+            validate_username "$uname" || fail "Invalid username."
+            run_auth_cli user-delete --username "$uname" ;;
+        *)
+            fail "Usage: sqlsniffer user <list|add|passwd|delete> [USERNAME]" ;;
+    esac
+}
+
+cli_token_command() {
+    require_root
+    local sub=${1:-}
+    shift || true
+    case "$sub" in
+        rotate|burn)
+            local auto_yes=false
+            [[ ${1:-} == "--yes" || ${1:-} == "-y" ]] && auto_yes=true
+            if [[ $auto_yes == false && -t 0 ]]; then
+                local confirm=""
+                read -r -p "Burn the current Superadmin token and demote the active Superadmin? [y/N]: " confirm
+                [[ $confirm =~ ^[Yy]$ ]] || { info "Cancelled."; return 0; }
+            fi
+            local out
+            out="$(run_auth_cli token-rotate --json)"
+            local new_tok demoted
+            new_tok="$(node -e 'const d = JSON.parse(process.argv[1]); process.stdout.write(d.superadminToken || "");' "$out")"
+            demoted="$(node -e 'const d = JSON.parse(process.argv[1]); process.stdout.write(d.previousSuperadminDemoted ? "yes" : "no");' "$out")"
+            printf '\n==================================================================\n'
+            printf '  Superadmin Token Rotated\n'
+            printf '==================================================================\n'
+            printf '  Previous Superadmin demoted : %s\n' "$demoted"
+            printf '  New Superadmin Token        : %s\n' "$new_tok"
+            printf '  WARNING: Shown ONCE only. Save it immediately!\n'
+            printf '==================================================================\n\n' ;;
+        *)
+            fail "Usage: sqlsniffer token rotate [--yes]" ;;
+    esac
+}
+
+cli_fail2ban_command() {
+    require_root
+    local sub=${1:-status}
+    shift || true
+    case "$sub" in
+        status)
+            command -v fail2ban-client >/dev/null 2>&1 || fail "Fail2ban is not installed. Run: sudo sqlsniffer fail2ban setup"
+            fail2ban-client status sqlsniffer-auth ;;
+        unban)
+            command -v fail2ban-client >/dev/null 2>&1 || fail "Fail2ban is not installed."
+            local ip=${1:-}
+            if [[ -z $ip ]]; then
+                read -r -p "IP address to unban: " ip
+            fi
+            validate_ip_address "$ip" || fail "Invalid IP address: $ip"
+            fail2ban-client set sqlsniffer-auth unbanip "$ip"
+            info "Unbanned $ip from sqlsniffer-auth jail." ;;
+        setup|configure)
+            configure_fail2ban "$(get_configured_port)" ;;
+        *)
+            fail "Usage: sqlsniffer fail2ban <status|unban IP|setup>" ;;
+    esac
+}
+
+interactive_menu() {
+    require_root
+    while true; do
+        printf '\n=============================================\n'
+        printf '  SQL-Sniffer Management Menu\n'
+        printf '=============================================\n'
+        printf '  1. Service status\n'
+        printf '  2. Start service\n'
+        printf '  3. Stop service\n'
+        printf '  4. Restart service\n'
+        printf '  5. View recent logs\n'
+        printf '  6. List users & Superadmin\n'
+        printf '  7. Add Viewer user\n'
+        printf '  8. Reset user password\n'
+        printf '  9. Delete user\n'
+        printf ' 10. Burn & rotate Superadmin token\n'
+        printf ' 11. Configure / renew Domain SSL (HTTPS)\n'
+        printf ' 12. Discover & grant web log permissions\n'
+        printf ' 13. Fail2ban brute-force status / unban IP\n'
+        printf '  0. Exit\n'
+        printf '=============================================\n'
+        local choice=""
+        read -r -p "Select an option [0-13]: " choice
+        case "$choice" in
+            1) systemctl status "$unit" --no-pager || true ;;
+            2) systemctl start "$unit" && info "Started." ;;
+            3) systemctl stop "$unit" && info "Stopped." ;;
+            4) systemctl restart "$unit" && info "Restarted." ;;
+            5) journalctl -u "$unit" -n 50 --no-pager || true ;;
+            6) cli_user_command list || true ;;
+            7) cli_user_command add || true ;;
+            8) cli_user_command passwd || true ;;
+            9) cli_user_command delete || true ;;
+            10) cli_token_command rotate || true ;;
+            11)
+                local d="" e=""
+                read -r -p "Domain (e.g. sniffer.example.com): " d
+                read -r -p "Email for Let's Encrypt (optional): " e
+                configure_nginx_ssl "$d" "$e" "$(get_configured_port)" && systemctl restart "$unit" || true ;;
+            12)
+                mapfile -t found < <(discover_web_logs)
+                grant_service_user_permissions "${found[@]:-}"
+                if (( ${#found[@]} > 0 )) && [[ -f $config/sqlsniffer.env ]]; then
+                    upsert_env_var "$config/sqlsniffer.env" "SQL_SNIFFER_LOG_SOURCES" "$(IFS=:; echo "${found[*]}")"
+                fi
+                info "Updated log permissions (${#found[@]} path(s) discovered)." ;;
+            13)
+                if command -v fail2ban-client >/dev/null 2>&1; then
+                    fail2ban-client status sqlsniffer-auth || true
+                    local unban_ip=""
+                    read -r -p "Enter an IP to unban (or press Enter to return): " unban_ip
+                    if [[ -n $unban_ip ]]; then
+                        cli_fail2ban_command unban "$unban_ip" || true
+                    fi
+                else
+                    local setup_f2b=""
+                    read -r -p "Fail2ban is not installed yet. Install & enable now? [Y/n]: " setup_f2b
+                    [[ ! $setup_f2b =~ ^[Nn]$ ]] && configure_fail2ban "$(get_configured_port)" || true
+                fi ;;
+            0) break ;;
+            *) printf 'Invalid selection.\n' ;;
+        esac
+    done
+}
+
+uninstall_app() {
+    require_root
+    require_systemd
+    lock_install
+    [[ -f $app/.managed-install ]] || fail "No managed installation found."
+    require_managed_path
+    if [[ -f $service ]]; then
+        systemctl stop "$unit"
+        systemctl disable "$unit"
+    fi
+    rm -f -- "$service" "$cli" "$app/current" "$app/current.new" "$app/.managed-install"
+    [[ ! -L $app/releases ]] && rm -rf -- "$app/releases"
+    rmdir -- "$app" 2>/dev/null || true
+    systemctl daemon-reload
+    systemctl reset-failed "$unit" 2>/dev/null || true
+    info "Removed service and application. Kept $state, $config, and any Nginx SSL config."
+}
+
+ORIGINAL_ARGS=("$@")
+if [[ ${1:-help} == --help || ${1:-help} == -h ]]; then
+    usage
+    exit 0
+fi
+
+action=${1:-help}
+if (( $# )); then shift; fi
+case "$action" in
+    help) usage ;;
+    install)
+        require_root
+        install_app false "$@" ;;
+    upgrade)
+        require_root
+        install_app true "$@" ;;
+    menu)
+        interactive_menu ;;
+    user)
+        cli_user_command "$@" ;;
+    token)
+        cli_token_command "$@" ;;
+    burn-token)
+        cli_token_command rotate "$@" ;;
+    ssl)
+        require_root
+        (( $# >= 1 && $# <= 2 )) || fail "Usage: sqlsniffer ssl DOMAIN [EMAIL]"
+        configure_nginx_ssl "$1" "${2:-}" "$(get_configured_port)"
+        systemctl restart "$unit" ;;
+    fail2ban)
+        cli_fail2ban_command "$@" ;;
+    uninstall)
+        require_root
+        (( $# == 0 )) || fail "Usage: sqlsniffer uninstall"
+        uninstall_app ;;
+    discover-logs)
+        mapfile -t found < <(discover_web_logs)
+        if (( ${#found[@]} == 0 )); then
+            info "No web-server access logs found on this host."
+        else
+            printf '%s\n' "${found[@]}"
+        fi ;;
+    grant-log-access)
+        require_root
+        id "$name" >/dev/null 2>&1 || fail "User '$name' does not exist. Run 'sudo sqlsniffer install' first."
+        mapfile -t found < <(discover_web_logs)
+        grant_service_user_permissions "${found[@]:-}"
+        if (( ${#found[@]} > 0 )) && [[ -f $config/sqlsniffer.env ]]; then
+            upsert_env_var "$config/sqlsniffer.env" "SQL_SNIFFER_LOG_SOURCES" "$(IFS=:; echo "${found[*]}")"
+        fi
+        info "Updated log read permissions for '$name' (${#found[@]} path(s) discovered)." ;;
+    start|stop|restart|enable|disable)
+        require_root
+        (( $# == 0 )) || fail "Usage: sqlsniffer $action"
+        require_systemd
+        systemctl "$action" "$unit" ;;
+    status)
+        require_systemd
+        systemctl status "$unit" --no-pager ;;
+    logs) service_logs "$@" ;;
+    health)
+        (( $# <= 1 )) || fail "Usage: sqlsniffer health [URL]"
+        base_url=${1:-http://127.0.0.1:$(get_configured_port)}
+        [[ $base_url =~ ^https?:// ]] || fail "Health check URL must start with http:// or https://."
+        curl --silent --show-error --fail --max-time 10 -- "${base_url%/}/api/health" ;;
+    paths)
+        printf 'Application: %s/current\nSettings: %s/sqlsniffer.env\nAuth store: %s\nData: %s\nService: %s\n' \
+            "$app" "$config" "$auth_file" "$state" "$service" ;;
+    *)
+        fail "Unknown command '$action'. Run sqlsniffer help." ;;
+esac

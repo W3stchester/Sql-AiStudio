@@ -1,0 +1,86 @@
+{
+  "schema_version": 2,
+  "application": "SQL-Sniffer",
+  "backup": {
+    "trigger": "manual",
+    "schedule": "Daily at 02:00 Tehran",
+    "scope": {
+      "verdict": "all",
+      "window": "last_24h",
+      "skip_empty": false
+    }
+  },
+  "exported_at_tehran": "16 Dec 2026, 16:53:30",
+  "exported_at_utc": "2026-12-16T13:23:30.903Z",
+  "timezone": "Asia/Tehran",
+  "summary": {
+    "total_records": 1,
+    "suspicious": 1,
+    "normal": 0,
+    "alerted": 0,
+    "attack_rate_pct": 100,
+    "avg_suspicious_risk_pct": 83.89,
+    "peak_risk_pct": 83.89,
+    "severity_buckets": {
+      "critical": 0,
+      "high": 1,
+      "moderate": 0,
+      "safe": 0
+    },
+    "attack_types": [
+      {
+        "type": "Tautology / Auth Bypass",
+        "count": 1
+      }
+    ],
+    "source_ips": [
+      {
+        "ip": "127.0.0.1",
+        "total": 1,
+        "suspicious": 1,
+        "country_code": "Local",
+        "country_name": "Local"
+      }
+    ]
+  },
+  "events": [
+    {
+      "id": 1,
+      "record_key": "394ea18984b34dc3a72a85adf972e732",
+      "time_tehran": "16 Dec 2026, 16:53:30",
+      "time_utc": "2026-12-16T13:23:30Z",
+      "timestamp_unix_ms": 1797427410000,
+      "verdict": "Suspicious",
+      "prediction": 1,
+      "confidence": 0.8389,
+      "risk_score_pct": 83.89,
+      "severity": "High",
+      "attack_type": "Tautology / Auth Bypass",
+      "detector_id": "default-logistic",
+      "model": "Default Logistic Regression",
+      "method": "GET",
+      "path": "/search",
+      "endpoint": "GET /search",
+      "query": "' OR 1=1 --",
+      "query_length": 11,
+      "source_ip": "127.0.0.1",
+      "location": {
+        "country_code": "Local",
+        "country_name": "Local",
+        "region": null,
+        "city": null,
+        "label": "Local",
+        "latitude": null,
+        "longitude": null
+      },
+      "user_agent": "node",
+      "origin": "Query Scan",
+      "domain": null,
+      "source": "scanner",
+      "log_source": "Query Scan",
+      "log_path": null,
+      "log_line": "127.0.0.1 - - [16/Dec/2026:13:23:30 +0000] \"GET /search?q='%20OR%201%3D1%20-- HTTP/1.1\" 200 512 \"sql-sniffer:inline-scan\" \"node\"",
+      "alerted": false
+    }
+  ]
+}

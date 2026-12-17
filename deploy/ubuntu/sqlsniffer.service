@@ -1,0 +1,30 @@
+[Unit]
+Description=SQL-Sniffer web dashboard and multi-source log collector
+After=network.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=sqlsniffer
+Group=sqlsniffer
+WorkingDirectory=/opt/sqlsniffer/current
+EnvironmentFile=/etc/sqlsniffer/sqlsniffer.env
+Environment=NODE_ENV=production
+ExecStart=/usr/bin/env npx --no-install tsx /opt/sqlsniffer/current/server.ts
+Restart=on-failure
+RestartSec=3
+TimeoutStartSec=60
+TimeoutStopSec=30
+StateDirectory=sqlsniffer
+StateDirectoryMode=0750
+ReadWritePaths=/var/lib/sqlsniffer
+ReadOnlyPaths=-/var/log -/etc/nginx -/etc/apache2 -/etc/httpd -/etc/caddy -/etc/lighttpd -/etc/haproxy
+UMask=0027
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target

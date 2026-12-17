@@ -1,0 +1,36 @@
+{
+  "name": "sql-sniffer",
+  "private": true,
+  "version": "2.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "tsx server.ts",
+    "build": "vite build --config frontend/vite.config.ts",
+    "start": "node server.ts",
+    "lint": "tsc -p frontend/tsconfig.app.json --noEmit && tsc -p tsconfig.server.json --noEmit",
+    "test": "tsx --test server/*.test.ts frontend/src/lib/*.test.ts"
+  },
+  "dependencies": {
+    "@types/nodemailer": "^8.0.2",
+    "country-flag-icons": "1.6.20",
+    "express": "^4.21.2",
+    "jspdf": "4.2.1",
+    "jspdf-autotable": "5.0.9",
+    "lucide-react": "^0.475.0",
+    "multer": "^2.0.0",
+    "nodemailer": "^10.6.5",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.1",
+    "@types/multer": "^1.4.12",
+    "@types/node": "^22.13.10",
+    "@types/react": "^19.0.10",
+    "@types/react-dom": "^19.0.4",
+    "@vitejs/plugin-react": "^4.3.4",
+    "tsx": "^4.19.3",
+    "typescript": "^5.7.3",
+    "vite": "^6.1.1"
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "flask",
+  "headers": [
+    { "source": "/", "headers": [{ "key": "Cache-Control", "value": "no-store" }, { "key": "Vercel-CDN-Cache-Control", "value": "no-store" }] },
+    { "source": "/index.html", "headers": [{ "key": "Cache-Control", "value": "no-store" }, { "key": "Vercel-CDN-Cache-Control", "value": "no-store" }] },
+    { "source": "/threats/:path*", "headers": [{ "key": "Cache-Control", "value": "no-store" }, { "key": "Vercel-CDN-Cache-Control", "value": "no-store" }] },
+    { "source": "/settings/:path*", "headers": [{ "key": "Cache-Control", "value": "no-store" }, { "key": "Vercel-CDN-Cache-Control", "value": "no-store" }] },
+    { "source": "/log-sources/:path*", "headers": [{ "key": "Cache-Control", "value": "no-store" }, { "key": "Vercel-CDN-Cache-Control", "value": "no-store" }] },
+    { "source": "/notifications/:path*", "headers": [{ "key": "Cache-Control", "value": "no-store" }, { "key": "Vercel-CDN-Cache-Control", "value": "no-store" }] }
+  ],
+  "buildCommand": "python3 backend/geoip_update.py && cd frontend && npm ci --no-audit --no-fund && npm run build && cd .. && mkdir -p public && cp -r frontend/dist/. public/",
+  "functions": {
+    "main.py": {
+      "includeFiles": "{ml/artifacts/**,public/**,geoip_data/**}",
+      "maxDuration": 60
+    }
+  }
+}
