@@ -51,3 +51,6 @@ geoip_data/
 # ---- OS ----
 .DS_Store
 Thumbs.db
+
+# Keep the original SQL dataset
+!data/Modified_SQL_Dataset.csv
