@@ -16,6 +16,7 @@ import {
   type PortableModel,
 } from './ml.ts'
 import { defaultScheduler, TaskPriority, type PriorityTaskScheduler } from './priorityScheduler.ts'
+import type { PythonMlBridge } from './pythonMl.ts'
 import type { StoredEvent } from './store.ts'
 
 export const MAX_BATCH_FILE_BYTES = 5 * 1024 * 1024 // 5 MiB
@@ -349,6 +350,7 @@ export interface ExecuteBatchScanParams {
   baseDir: string
   fileName: string
   scheduler?: PriorityTaskScheduler
+  pythonBridge?: PythonMlBridge
 }
 
 function finalizeBatchResponse(
@@ -531,9 +533,13 @@ export async function executeBatchScanAsync(params: ExecuteBatchScanParams): Pro
     const sliceQueries: string[] = []
     for (let i = start; i < end; i++) sliceQueries.push(parsed.rows[i].query)
 
-    const sliceProbs = portable
-      ? scoreQueries(portable, sliceQueries)
-      : sliceQueries.map((q) => detectWithDefault(q, baseDir).confidence)
+    const sliceProbs = params.pythonBridge
+      ? portable
+        ? await params.pythonBridge.scoreQueries(portable, sliceQueries)
+        : (await params.pythonBridge.detectDefaultBatch(sliceQueries, baseDir)).map((d) => d.confidence)
+      : portable
+        ? scoreQueries(portable, sliceQueries)
+        : sliceQueries.map((q) => detectWithDefault(q, baseDir).confidence)
 
     for (let k = 0; k < sliceProbs.length; k++) {
       const i = start + k
