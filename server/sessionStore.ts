@@ -9,7 +9,10 @@ export interface SessionEntry {
 }
 
 export class SessionStore {
-  constructor(private readonly db = new DatabaseSync(':memory:')) {
+  private readonly db: DatabaseSync
+
+  constructor(db = new DatabaseSync(':memory:')) {
+    this.db = db
     db.exec(`
       CREATE TABLE IF NOT EXISTS auth_sessions (
         token_hash TEXT NOT NULL PRIMARY KEY,

@@ -187,7 +187,10 @@ export class AuthManager {
   readonly filePath: string
   private state: AuthStateFile
   private loadedMtimeMs = -1
-  constructor(filePath: string, private sessions?: SessionStore) {
+  private sessions?: SessionStore
+
+  constructor(filePath: string, sessions?: SessionStore) {
+    this.sessions = sessions
     this.filePath = resolve(filePath)
     this.state = emptyState()
     this.reloadIfChanged(true)

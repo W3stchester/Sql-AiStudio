@@ -11,12 +11,22 @@ import { performance } from 'node:perf_hooks'
  *   LOW      (3): Background CSV Model Training (higher priority than Batch Scan)
  *   BACKGROUND (4): Streaming Batch CSV Scan (lowest priority; yields to everything above)
  */
-export enum TaskPriority {
-  CRITICAL = 0,
-  HIGH = 1,
-  NORMAL = 2,
-  LOW = 3,
-  BACKGROUND = 4,
+export const TaskPriority = {
+  CRITICAL: 0,
+  HIGH: 1,
+  NORMAL: 2,
+  LOW: 3,
+  BACKGROUND: 4,
+} as const
+
+export type TaskPriority = (typeof TaskPriority)[keyof typeof TaskPriority]
+
+const PRIORITY_NAMES: Record<TaskPriority, string> = {
+  0: 'CRITICAL',
+  1: 'HIGH',
+  2: 'NORMAL',
+  3: 'LOW',
+  4: 'BACKGROUND',
 }
 
 export interface CheckpointOptions {
@@ -260,7 +270,7 @@ export class PriorityTaskScheduler {
   } {
     const active: Record<string, number> = {}
     for (const [prio, count] of this.activeCounts.entries()) {
-      active[TaskPriority[prio]] = count
+      active[PRIORITY_NAMES[prio]] = count
     }
     return {
       active,
