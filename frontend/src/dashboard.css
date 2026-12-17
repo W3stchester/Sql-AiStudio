@@ -5305,6 +5305,9 @@ code, pre, .source-ip, .mono { font-family: var(--font-mono); }
 .pref-subfilter-grid-2 {
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
+.pref-subfilter-source {
+  grid-column: 1 / -1;
+}
 .pref-date-pair {
   grid-column: 1 / -1;
   display: grid;
@@ -6022,16 +6025,8 @@ code, pre, .source-ip, .mono { font-family: var(--font-mono); }
   align-items: center;
   flex-wrap: wrap;
 }
-.event-delete-confirm {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-.event-delete-confirm > span {
-  font-size: 12.5px;
-  color: #fda4af;
-  margin-right: 4px;
+.event-details-close {
+  margin-inline-start: auto;
 }
 
 .pref-scope-panel {

@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState, type CSSProperties, type FormEvent } from 'react'
-import { AlertCircle, Bell, Loader2, Mail, Plus, Send, Trash2, X } from 'lucide-react'
+import { AlertCircle, Bell, Loader2, Mail, Plug, Plus, Send, Trash2, X } from 'lucide-react'
 import { sameStringList } from '../lib/format'
 import { apiRequest } from '../lib/modelLab'
 import { adminHeaders, isAdminAuthError } from '../lib/storage'
 import { toast } from '../lib/toastStore'
-import type { TelegramRecipient } from '../types'
+import type { NotificationsSection, TelegramRecipient } from '../types'
 import AdminAccess from './AdminAccess'
 import ChoiceMenu from './ChoiceMenu'
 import Dialog from './Dialog'
@@ -12,6 +12,11 @@ import RecipientMultiSelect from './RecipientMultiSelect'
 import { NotificationSkeleton } from './Skeleton'
 
 type Channel = 'email' | 'telegram'
+
+const NOTIF_SUBTABS: Array<{ id: NotificationsSection; label: string; icon: typeof Bell }> = [
+  { id: 'notifications', label: 'Notification', icon: Bell },
+  { id: 'connections', label: 'External Connections', icon: Plug },
+]
 
 interface Email {
   enabled: boolean
@@ -65,7 +70,15 @@ function sameTelegramList(a: readonly TelegramRecipient[], b: readonly TelegramR
   return a.every((item, idx) => item.chat_id === b[idx].chat_id && item.name === b[idx].name)
 }
 
-export default function NotificationSettings({ preloading = false }: { preloading?: boolean }) {
+export default function NotificationSettings({
+  preloading = false,
+  activeSection = 'notifications',
+  onSelectSection,
+}: {
+  preloading?: boolean
+  activeSection?: NotificationsSection
+  onSelectSection?: (section: NotificationsSection) => void
+}) {
   const [config, setConfig] = useState<Config | undefined>(() => cachedConfig)
   const [needsAdmin, setNeedsAdmin] = useState(false)
   const [loadFailed, setLoadFailed] = useState('')
@@ -501,41 +514,73 @@ export default function NotificationSettings({ preloading = false }: { preloadin
   const thresholdDirty = Boolean(config?.available && Math.round(alertMinRisk) !== savedAlertMinRisk)
 
   return (
-    <section className="page-section" aria-label="External connections and notifications">
-      {needsAdmin && <AdminAccess onConnect={() => { void load() }} />}
-
-      {preloading ? (
-        <NotificationSkeleton />
-      ) : !config?.available ? (
-        <div>
-          {config?.available === false && (
-            <div className="panel extra-panel">
-              <p className="lab-note">
-                Email and Telegram connections require a running SQL-Sniffer server. Open this page on that server to configure credentials.
-              </p>
-            </div>
-          )}
-          {!config && !loadFailed && <NotificationSkeleton />}
-          {loadFailed && !needsAdmin && (
-            <div className="panel extra-panel empty-state-box" style={{ paddingBlock: 32 }}>
-              <p>{loadFailed}</p>
-              <button type="button" className="secondary-button" disabled={!!pending.load} onClick={() => void load()}>
-                {pending.load && <Loader2 size={14} className="spin-icon" aria-hidden="true" />}
-                {pending.load ? 'Retrying…' : 'Retry'}
+    <section className="page-section" aria-label="Alerts and external connections">
+      <div className="page-stack pref-hub">
+        <div className="pref-subtabs" role="tablist" aria-label="Alerts & Channels sections">
+          {NOTIF_SUBTABS.map(({ id, label, icon: Icon }) => {
+            const active = activeSection === id
+            return (
+              <button
+                key={id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                className="pref-subtab"
+                data-active={active}
+                onClick={() => onSelectSection?.(id)}
+              >
+                <Icon size={15} aria-hidden="true" />
+                <span>{label}</span>
               </button>
-            </div>
-          )}
+            )
+          })}
         </div>
-      ) : (
-        <div className="page-stack">
-          <section className="panel extra-panel alerts-control-panel" aria-labelledby="alert-notifications-heading">
-            <div className="section-head">
-              <div>
-                <h2 id="alert-notifications-heading">Alert Notifications</h2>
-                <p>Enable or pause real-time security alerts and pick target recipients for each connected channel.</p>
+
+        {needsAdmin && <AdminAccess onConnect={() => { void load() }} />}
+
+        {preloading ? (
+          <NotificationSkeleton />
+        ) : !config?.available ? (
+          <div>
+            {config?.available === false && (
+              <div className="panel extra-panel">
+                <p className="lab-note">
+                  Email and Telegram connections require a running SQL-Sniffer server. Open this page on that server to configure credentials.
+                </p>
               </div>
-              <Bell size={17} aria-hidden="true" />
+            )}
+            {!config && !loadFailed && <NotificationSkeleton />}
+            {loadFailed && !needsAdmin && (
+              <div className="panel extra-panel empty-state-box" style={{ paddingBlock: 32 }}>
+                <p>{loadFailed}</p>
+                <button type="button" className="secondary-button" disabled={!!pending.load} onClick={() => void load()}>
+                  {pending.load && <Loader2 size={14} className="spin-icon" aria-hidden="true" />}
+                  {pending.load ? 'Retrying…' : 'Retry'}
+                </button>
+              </div>
+            )}
+          </div>
+        ) : activeSection === 'notifications' ? (
+          <section className="pref-section-block" aria-labelledby="notif-section-heading">
+            <div className="pref-section-banner">
+              <div>
+                <span className="pref-section-kicker">Real-Time Alerting</span>
+                <h2 id="notif-section-heading">Notification</h2>
+                <p>
+                  Enable or pause real-time security alerts, choose target recipients per channel, and set the minimum risk threshold.
+                </p>
+              </div>
+              <Bell size={18} aria-hidden="true" />
             </div>
+
+            <section className="panel extra-panel alerts-control-panel" aria-labelledby="alert-notifications-heading">
+              <div className="section-head">
+                <div>
+                  <h2 id="alert-notifications-heading">Alert Notifications</h2>
+                  <p>Enable or pause real-time security alerts and pick target recipients for each connected channel.</p>
+                </div>
+                <Bell size={17} aria-hidden="true" />
+              </div>
 
             <div className="alerts-toggle-grid" role="group" aria-label="Security alert notification channels">
               <div className="mode-row-with-recipients">
@@ -565,7 +610,7 @@ export default function NotificationSettings({ preloading = false }: { preloadin
                     </strong>
                     <small>
                       {!config.email.enabled
-                        ? 'Connect and enable Email below first'
+                        ? 'Connect and enable Email in External Connections first'
                         : config.email.alert_enabled
                           ? 'Sending HTML alert emails when SQLi attacks are detected'
                           : 'Paused — Email remains connected for exports & backups'}
@@ -619,7 +664,7 @@ export default function NotificationSettings({ preloading = false }: { preloadin
                     </strong>
                     <small>
                       {!config.telegram.enabled
-                        ? 'Connect and enable Telegram below first'
+                        ? 'Connect and enable Telegram in External Connections first'
                         : config.telegram.alert_enabled
                           ? 'Sending interactive Telegram alerts for flagged requests'
                           : 'Paused — Telegram remains connected for exports & backups'}
@@ -701,9 +746,22 @@ export default function NotificationSettings({ preloading = false }: { preloadin
                 </button>
               </div>
             </form>
+            </section>
           </section>
+        ) : (
+          <section className="pref-section-block" aria-labelledby="conn-section-heading">
+            <div className="pref-section-banner">
+              <div>
+                <span className="pref-section-kicker">Messaging Integrations</span>
+                <h2 id="conn-section-heading">External Connections</h2>
+                <p>
+                  Configure SMTP email credentials and Telegram bot settings used across security alerts, exports, and backups.
+                </p>
+              </div>
+              <Plug size={18} aria-hidden="true" />
+            </div>
 
-          <div className="channel-grid">
+            <div className="channel-grid">
             <form
               className="channel-card"
               data-active={config.email.enabled}
@@ -1070,9 +1128,10 @@ export default function NotificationSettings({ preloading = false }: { preloadin
                 </div>
               </div>
             </form>
-          </div>
-        </div>
-      )}
+            </div>
+          </section>
+        )}
+      </div>
 
       {pendingRemoveRecipient && (
         <Dialog

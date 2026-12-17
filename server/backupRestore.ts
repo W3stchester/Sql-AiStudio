@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { AuthBackupState, AuthManager, AuthUserRecord } from './auth.ts'
 import {
@@ -26,6 +26,7 @@ import {
   type TelegramChannelConfig,
 } from './notifications.ts'
 import {
+  matchesClearEventFilter,
   type ClearEventsFilter,
   type MemoryStore,
   type PortableRun,
@@ -192,6 +193,16 @@ function isValidIsoOrEmpty(v: unknown): string | null {
   return trimmed
 }
 
+function formatClearSourceLabel(id: string): string {
+  if (id === 'query_scan') return 'Query Scan'
+  if (id.startsWith('log:')) {
+    const logPath = id.slice(4)
+    return basename(logPath) || logPath
+  }
+  if (id.startsWith('log_name:')) return id.slice(9)
+  return id
+}
+
 function normalizeEventsFilter(raw?: ClearEventsFilter): ClearEventsFilter {
   if (!raw || typeof raw !== 'object') return {}
   const verdict = raw.verdict === 'Suspicious' || raw.verdict === 'Normal' ? raw.verdict : 'all'
@@ -199,16 +210,41 @@ function normalizeEventsFilter(raw?: ClearEventsFilter): ClearEventsFilter {
   if ('feedback' in raw && raw.feedback !== 'all') {
     throw new Error('Event classification filters are no longer supported. Remove the filter and try again.')
   }
+  let sources: string[] | undefined
+  if (raw.sources !== undefined && raw.sources !== null) {
+    if (!Array.isArray(raw.sources)) {
+      throw new Error('Event source filter must be an array of source identifiers.')
+    }
+    const cleaned: string[] = []
+    for (const item of raw.sources) {
+      if (typeof item !== 'string') {
+        throw new Error('Each event source identifier must be a string.')
+      }
+      const trimmed = item.trim()
+      if (!trimmed || trimmed.length > 512 || /[\x00-\x1f\x7f]/.test(trimmed)) {
+        throw new Error('Invalid event source identifier.')
+      }
+      if (!cleaned.includes(trimmed)) cleaned.push(trimmed)
+    }
+    if (cleaned.length > 100) {
+      throw new Error('You can filter by up to 100 event sources at once.')
+    }
+    if (cleaned.length > 0) sources = cleaned
+  }
   return {
     from: isValidIsoOrEmpty(raw.from),
     until: isValidIsoOrEmpty(raw.until),
     verdict,
     alerted,
+    ...(sources ? { sources } : {}),
   }
 }
 
 function describeEventsFilter(f: ClearEventsFilter): string {
   const parts: string[] = []
+  if (f.sources && f.sources.length > 0) {
+    parts.push(`Sources: ${f.sources.map(formatClearSourceLabel).join(', ')}`)
+  }
   if (f.verdict && f.verdict !== 'all') parts.push(`Verdict: ${f.verdict}`)
   if (f.alerted && f.alerted !== 'all') parts.push(f.alerted === 'alerted' ? 'Alerted only' : 'Unalerted only')
   if (f.from || f.until) parts.push(`Range: ${f.from ? f.from.slice(0, 10) : '...'} to ${f.until ? f.until.slice(0, 10) : '...'}`)
@@ -774,15 +810,7 @@ export function buildManualBackup(
 
   if (selectedCats.includes('events')) {
     const f = normalizeEventsFilter(req.eventsFilter)
-    const all = store.allEvents()
-    bundle.events = all.filter((ev) => {
-      if (f.verdict && f.verdict !== 'all' && ev.verdict !== f.verdict) return false
-      if (f.alerted === 'alerted' && ev.alerted !== 1) return false
-      if (f.alerted === 'unalerted' && ev.alerted === 1) return false
-      if (f.from && ev.ts < f.from) return false
-      if (f.until && ev.ts > f.until) return false
-      return true
-    })
+    bundle.events = store.allEvents().filter((ev) => matchesClearEventFilter(ev, f))
   }
 
   if (selectedCats.includes('connections')) {

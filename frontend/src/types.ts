@@ -1,6 +1,7 @@
 // Shared API types for SQL-Sniffer. Shapes mirror the live Flask backend.
 
 export type PreferencesSection = 'telemetry-scope' | 'manual-backup' | 'scheduled-backup' | 'clear-history'
+export type NotificationsSection = 'notifications' | 'connections'
 
 export interface TelemetrySourceOption {
   id: string

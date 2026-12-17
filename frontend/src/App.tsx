@@ -14,6 +14,7 @@ import {
   type LogoutActivitySnapshot,
 } from './lib/backgroundJobs'
 import { resolveEventOrigin } from './lib/eventExportData'
+import { isQueryScanEvent } from './lib/eventFilters'
 import { absoluteTime, tehranClock, thousands } from './lib/format'
 import { preview, previewEvents } from './lib/preview'
 import { usePolling } from './lib/usePolling'
@@ -28,7 +29,7 @@ import SourceFlag, { countryName } from './components/SourceFlag'
 import AlertToast from './components/AlertToast'
 import ToastViewport from './components/ToastViewport'
 import { PageSkeleton } from './components/Skeleton'
-import type { AlertDeliveryJob, PreferencesSection, ScanEvent } from './types'
+import type { AlertDeliveryJob, NotificationsSection, PreferencesSection, ScanEvent } from './types'
 
 type Mode = 'auto' | 'live' | 'sample'
 const MODE_STORAGE_KEY = 'sql-sniffer-mode'
@@ -74,10 +75,10 @@ const pages = {
   },
   notifications: {
     path: '/notifications/',
-    label: 'External Connections',
-    title: 'External Connections',
-    subtitle: 'Connect Email and Telegram accounts and control live security alert notifications.',
-    icon: Plug,
+    label: 'Alerts & Channels',
+    title: 'Alerts & Channels',
+    subtitle: 'Configure real-time security alert rules and manage Email and Telegram connections.',
+    icon: Bell,
   },
   access: {
     path: '/access/',
@@ -116,6 +117,18 @@ function parsePrefSectionFromLocation(): PreferencesSection {
   const raw = params.get('section') || window.location.hash.replace(/^#/, '')
   if (raw === 'telemetry-scope' || raw === 'scheduled-backup' || raw === 'clear-history' || raw === 'manual-backup') return raw
   return 'manual-backup'
+}
+
+const NOTIF_SUBMENU_ITEMS: Array<{ id: NotificationsSection; label: string; icon: typeof Bell }> = [
+  { id: 'notifications', label: 'Notification', icon: Bell },
+  { id: 'connections', label: 'External Connections', icon: Plug },
+]
+
+function parseNotifSectionFromLocation(): NotificationsSection {
+  const params = new URLSearchParams(window.location.search)
+  const raw = params.get('section') || window.location.hash.replace(/^#/, '')
+  if (raw === 'connections' || raw === 'notifications') return raw
+  return 'notifications'
 }
 
 const routes = {
@@ -165,6 +178,8 @@ export default function App() {
   const [page, setPage] = useState(currentPage)
   const [prefSection, setPrefSection] = useState<PreferencesSection>(parsePrefSectionFromLocation)
   const [prefMenuOpen, setPrefMenuOpen] = useState<boolean>(() => currentPage() === 'preferences')
+  const [notifSection, setNotifSection] = useState<NotificationsSection>(parseNotifSectionFromLocation)
+  const [notifMenuOpen, setNotifMenuOpen] = useState<boolean>(() => currentPage() === 'notifications')
   const navigated = useRef(false)
   const navRef = useRef<HTMLElement>(null)
   const [navFadeBottom, setNavFadeBottom] = useState(false)
@@ -314,7 +329,7 @@ export default function App() {
       window.removeEventListener('resize', updateFade)
       ro?.disconnect()
     }
-  }, [authenticated, isSuperadmin, menuOpen, prefMenuOpen])
+  }, [authenticated, isSuperadmin, menuOpen, prefMenuOpen, notifMenuOpen])
 
   // Hard 15-second max lifetime for the live notification delivery pop-up
   useEffect(() => {
@@ -360,6 +375,7 @@ export default function App() {
       navigated.current = true
       setPage(currentPage())
       setPrefSection(parsePrefSectionFromLocation())
+      setNotifSection(parseNotifSectionFromLocation())
       setMenuOpen(false)
       setModal(null)
     }
@@ -377,7 +393,11 @@ export default function App() {
     setModal(null)
     navigated.current = true
     const targetUrl =
-      next === 'preferences' ? `${pages.preferences.path}?section=${prefSection}` : pages[next].path
+      next === 'preferences'
+        ? `${pages.preferences.path}?section=${prefSection}`
+        : next === 'notifications'
+          ? `${pages.notifications.path}?section=${notifSection}`
+          : pages[next].path
     window.history.pushState(null, '', targetUrl)
     setPage(next)
     window.scrollTo(0, 0)
@@ -390,6 +410,16 @@ export default function App() {
     navigated.current = true
     window.history.pushState(null, '', `${pages.preferences.path}?section=${section}`)
     setPage('preferences')
+    window.scrollTo(0, 0)
+  }
+
+  function navigateToNotificationsSection(section: NotificationsSection) {
+    setMenuOpen(false)
+    setModal(null)
+    setNotifSection(section)
+    navigated.current = true
+    window.history.pushState(null, '', `${pages.notifications.path}?section=${section}`)
+    setPage('notifications')
     window.scrollTo(0, 0)
   }
 
@@ -429,7 +459,7 @@ export default function App() {
   }
 
   async function handleDeleteSelectedEvent() {
-    if (!selected || selected.source === 'sample' || !isSuperadmin) return
+    if (!selected || selected.source === 'sample' || !isSuperadmin || !isQueryScanEvent(selected)) return
     const numericId = typeof selected.id === 'number' ? selected.id : Number(selected.id)
     if (!Number.isInteger(numericId) || numericId < 1 || deletingEventId !== null) return
     setDeletingEventId(numericId)
@@ -620,6 +650,59 @@ export default function App() {
               <p className="sidebar-label">Workspace</p>
               {visiblePages.map((key) => {
                 const { path, label, icon: Icon } = pages[key]
+                if (key === 'notifications') {
+                  return (
+                    <div key={path} className="nav-group">
+                      <div className={'nav-item-split' + (page === 'notifications' ? ' nav-active' : '')}>
+                        <a
+                          href={`${path}?section=${notifSection}`}
+                          onPointerEnter={() => preload('notifications')}
+                          onFocus={() => preload('notifications')}
+                          onClick={(event) => navigate(event, 'notifications')}
+                          className="nav-item-link"
+                          aria-current={page === 'notifications' ? 'page' : undefined}
+                        >
+                          <Icon size={16} strokeWidth={1.85} />
+                          <span>{label}</span>
+                        </a>
+                        <button
+                          type="button"
+                          className="nav-expand-btn"
+                          aria-expanded={notifMenuOpen}
+                          aria-controls="notif-sidebar-submenu"
+                          aria-label={notifMenuOpen ? 'Collapse Alerts & Channels submenu' : 'Expand Alerts & Channels submenu'}
+                          onClick={() => setNotifMenuOpen((v) => !v)}
+                        >
+                          {notifMenuOpen ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
+                        </button>
+                      </div>
+                      {notifMenuOpen && (
+                        <div id="notif-sidebar-submenu" className="nav-submenu" role="group" aria-label="Alerts & Channels sections">
+                          {NOTIF_SUBMENU_ITEMS.map(({ id, label: subLabel, icon: SubIcon }) => {
+                            const subActive = page === 'notifications' && notifSection === id
+                            return (
+                              <a
+                                key={id}
+                                href={`${path}?section=${id}`}
+                                className={'nav-subitem' + (subActive ? ' nav-subitem-active' : '')}
+                                aria-current={subActive ? 'page' : undefined}
+                                onPointerEnter={() => preload('notifications')}
+                                onClick={(event) => {
+                                  if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
+                                  event.preventDefault()
+                                  navigateToNotificationsSection(id)
+                                }}
+                              >
+                                <SubIcon size={13} strokeWidth={1.85} aria-hidden="true" />
+                                <span>{subLabel}</span>
+                              </a>
+                            )
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )
+                }
                 if (key === 'preferences') {
                   return (
                     <div key={path} className="nav-group">
@@ -1004,7 +1087,12 @@ export default function App() {
               ) : (
                 <>
                   {page === 'logs' && <LogSources />}
-                  {page === 'notifications' && <NotificationSettings />}
+                  {page === 'notifications' && (
+                    <NotificationSettings
+                      activeSection={notifSection}
+                      onSelectSection={navigateToNotificationsSection}
+                    />
+                  )}
                   {page === 'preferences' && (
                     <PreferencesPage
                       activeSection={prefSection}
@@ -1137,43 +1225,36 @@ export default function App() {
 
             <div className="dialog-actions event-details-actions">
               {isSuperadmin && selected.source !== 'sample' && Number.isInteger(Number(selected.id)) && Number(selected.id) >= 1 && (
-                confirmDeleteEventId === Number(selected.id) ? (
-                  <div className="event-delete-confirm">
-                    <span>Delete this event permanently?</span>
-                    <button
-                      type="button"
-                      className="secondary-button"
-                      disabled={deletingEventId === Number(selected.id)}
-                      onClick={() => setConfirmDeleteEventId(null)}
-                    >
-                      Cancel
-                    </button>
-                    <button
-                      type="button"
-                      className="danger-button"
-                      disabled={deletingEventId === Number(selected.id)}
-                      onClick={() => void handleDeleteSelectedEvent()}
-                    >
-                      {deletingEventId === Number(selected.id) ? (
-                        <Loader2 size={14} className="spin-icon" aria-hidden="true" />
-                      ) : (
-                        <Trash2 size={14} aria-hidden="true" />
-                      )}
-                      {deletingEventId === Number(selected.id) ? 'Deleting…' : 'Confirm delete'}
-                    </button>
-                  </div>
+                !isQueryScanEvent(selected) ? (
+                  <span className="lab-note">Log-source events cannot be deleted individually.</span>
                 ) : (
                   <button
                     type="button"
                     className="danger-button"
-                    onClick={() => setConfirmDeleteEventId(Number(selected.id))}
+                    disabled={deletingEventId === Number(selected.id)}
+                    onClick={() => {
+                      const eventId = Number(selected.id)
+                      if (confirmDeleteEventId === eventId) {
+                        void handleDeleteSelectedEvent()
+                      } else {
+                        setConfirmDeleteEventId(eventId)
+                      }
+                    }}
                   >
-                    <Trash2 size={14} aria-hidden="true" />
-                    Delete event
+                    {deletingEventId === Number(selected.id) ? (
+                      <Loader2 size={14} className="spin-icon" aria-hidden="true" />
+                    ) : (
+                      <Trash2 size={14} aria-hidden="true" />
+                    )}
+                    {deletingEventId === Number(selected.id)
+                      ? 'Deleting…'
+                      : confirmDeleteEventId === Number(selected.id)
+                        ? 'Are you sure?'
+                        : 'Delete event'}
                   </button>
                 )
               )}
-              <button type="button" className="secondary-button" onClick={closeModal}>Close</button>
+              <button type="button" className="secondary-button event-details-close" onClick={closeModal}>Close</button>
             </div>
           </div>
         </Dialog>

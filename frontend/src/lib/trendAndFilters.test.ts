@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { emptyFilters, eventQuery, getEventSourceKey, matchingEvents } from './eventFilters'
+import { emptyFilters, eventQuery, getEventSourceKey, isQueryScanEvent, matchingEvents } from './eventFilters'
 import { summarizeAppliedFilters } from './reportSummary'
 import { computeTrendTickIndices, isHalfHourSeries, sliceTrendSeries } from './trendUtils'
 import type { ScanEvent, TimeseriesBucket } from '../types'
@@ -98,6 +98,9 @@ test('eventFilters classifies event sources, builds queries, filters locally, an
 
   assert.equal(getEventSourceKey(events[0]), 'query_scan')
   assert.equal(getEventSourceKey(events[1]), 'log:/var/log/nginx/access.log')
+  assert.equal(isQueryScanEvent(events[0]), true)
+  assert.equal(isQueryScanEvent(events[1]), false)
+  assert.equal(isQueryScanEvent({ source: 'access_log', log_source: 'Apache', log_path: null }), false)
 
   const q = eventQuery({ ...emptyFilters, sources: ['log:/var/log/nginx/access.log'] }, '')
   assert.deepEqual(q.sources, ['log:/var/log/nginx/access.log'])

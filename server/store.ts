@@ -104,11 +104,20 @@ export function getEventSourceKey(ev: {
   return 'query_scan'
 }
 
+export function isQueryScanEvent(ev: {
+  source?: string | null
+  log_source?: string | null
+  log_path?: string | null
+}): boolean {
+  return getEventSourceKey(ev) === 'query_scan'
+}
+
 export interface ClearEventsFilter {
   from?: string | null
   until?: string | null
   verdict?: 'all' | 'Suspicious' | 'Normal'
   alerted?: 'all' | 'alerted' | 'unalerted'
+  sources?: string[]
 }
 
 export function eventTimestamp(date = new Date()): string {
@@ -168,7 +177,7 @@ interface SqliteEventRow {
   domain: string | null
 }
 
-function matchesClearEventFilter(ev: StoredEvent, filter: ClearEventsFilter): boolean {
+export function matchesClearEventFilter(ev: StoredEvent, filter: ClearEventsFilter): boolean {
   if (filter.verdict && filter.verdict !== 'all') {
     if (ev.verdict !== filter.verdict) return false
   }
@@ -176,6 +185,9 @@ function matchesClearEventFilter(ev: StoredEvent, filter: ClearEventsFilter): bo
   if (filter.alerted === 'unalerted' && ev.alerted === 1) return false
   if (filter.from && ev.ts < filter.from) return false
   if (filter.until && ev.ts > filter.until) return false
+  if (Array.isArray(filter.sources) && filter.sources.length > 0) {
+    if (!filter.sources.includes(getEventSourceKey(ev))) return false
+  }
   return true
 }
 

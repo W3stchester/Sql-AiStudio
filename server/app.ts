@@ -89,6 +89,7 @@ import { defaultScheduler, TaskPriority } from './priorityScheduler.ts'
 import {
   eventTimestamp,
   getEventSourceKey,
+  isQueryScanEvent,
   MemoryStore,
   type StoredEvent,
   type TelemetrySourceOption,
@@ -1186,10 +1187,18 @@ export function createApiApp(options: AppOptions = {}): { app: Express; store: M
       res.status(400).json({ error: 'Event ID must be a positive integer.' })
       return
     }
-    if (!store.deleteEventById(id)) {
+    const existing = store.getEventById(id)
+    if (!existing) {
       res.status(404).json({ error: 'Event not found.' })
       return
     }
+    if (!isQueryScanEvent(existing)) {
+      res.status(403).json({
+        error: 'Events ingested from log sources cannot be deleted individually. Use Clear History to clear log events.',
+      })
+      return
+    }
+    store.deleteEventById(id)
     res.json({ deleted: true, id })
   })
 

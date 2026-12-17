@@ -42,6 +42,12 @@ export function getEventSourceKey(
   return 'query_scan'
 }
 
+export function isQueryScanEvent(
+  ev: Pick<ScanEvent, 'source' | 'log_source' | 'log_path'>,
+): boolean {
+  return getEventSourceKey(ev) === 'query_scan'
+}
+
 export const attackFamilies = [
   'Comment Injection', 'Tautology / Auth Bypass', 'Union-based', 'Time-based Blind', 'Error-based',
   'Stacked Queries', 'Command Execution', 'Schema Enumeration', 'Generic / Obfuscated',

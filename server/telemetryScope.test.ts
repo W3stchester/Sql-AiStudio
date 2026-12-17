@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import { createApiApp } from './app.ts'
-import { getEventSourceKey, MemoryStore } from './store.ts'
+import { getEventSourceKey, isQueryScanEvent, MemoryStore } from './store.ts'
 
 function formatTehranClock(iso: string): string {
   return new Intl.DateTimeFormat('en-GB', {
@@ -96,6 +96,9 @@ describe('Telemetry source keys, 30-min chart buckets, individual delete, and Pr
       assert.equal(getEventSourceKey(qEv), 'query_scan')
       assert.equal(getEventSourceKey(nginxEv), 'log:/var/log/nginx/access.log')
       assert.equal(getEventSourceKey(apacheEv), 'log:/var/log/apache2/access.log')
+      assert.equal(isQueryScanEvent(qEv), true)
+      assert.equal(isQueryScanEvent(nginxEv), false)
+      assert.equal(isQueryScanEvent(apacheEv), false)
 
       // Timeseries geometry: 49 buckets at 30m intervals.
       // First point = 11:00, second point = 11:30, 2nd-to-last = 10:30, last = 11:00 Tehran.
@@ -125,16 +128,24 @@ describe('Telemetry source keys, 30-min chart buckets, individual delete, and Pr
         [qEv.id, apacheEv.id].sort(),
       )
 
+      // Clear-history filter counts and deletes by source
+      assert.equal(store.countEventsByFilter({ sources: ['log:/var/log/apache2/access.log'] }), 1)
+      assert.equal(store.countEventsByFilter({ sources: ['query_scan', 'log:/var/log/apache2/access.log'] }), 2)
+
       // Delete single event and verify persistence across reload
       assert.equal(store.deleteEventById(nginxEv.id), true)
       assert.equal(store.deleteEventById(nginxEv.id), false)
       assert.equal(store.getEventById(nginxEv.id), null)
+      assert.equal(store.deleteEventsByFilter({ sources: ['log:/var/log/apache2/access.log'] }), 1)
+      assert.equal(store.allEvents().length, 1)
+      assert.equal(store.allEvents()[0].id, qEv.id)
       store.close()
 
       const reloaded = new MemoryStore({ dbPath })
       try {
         assert.equal(reloaded.getEventById(nginxEv.id), null)
-        assert.equal(reloaded.allEvents().length, 2)
+        assert.equal(reloaded.getEventById(apacheEv.id), null)
+        assert.equal(reloaded.allEvents().length, 1)
       } finally {
         reloaded.close()
       }
@@ -298,8 +309,16 @@ describe('Telemetry source keys, 30-min chart buckets, individual delete, and Pr
       assert.equal(sourcesMeta.scoped_sources.some((s) => s.id === 'query_scan'), true)
       assert.equal(sourcesMeta.scoped_sources.some((s) => s.id === 'log:/var/log/nginx/access.log'), true)
 
-      // Single event deletion
-      const delRes = await fetch(`${base}/api/events/${logEv.id}`, {
+      // Log-source events MUST NOT be deletable individually (403)
+      const forbiddenLogDel = await fetch(`${base}/api/events/${logEv.id}`, {
+        method: 'DELETE',
+        headers: adminHeaders,
+      })
+      assert.equal(forbiddenLogDel.status, 403)
+      assert.ok(store.getEventById(logEv.id))
+
+      // Query Scan events CAN be deleted individually by Superadmin
+      const delRes = await fetch(`${base}/api/events/${qEv.id}`, {
         method: 'DELETE',
         headers: adminHeaders,
       })
@@ -310,11 +329,80 @@ describe('Telemetry source keys, 30-min chart buckets, individual delete, and Pr
       }
       assert.equal(afterDelStats.totals.requests, 1)
 
-      const delMissingRes = await fetch(`${base}/api/events/${logEv.id}`, {
+      const delMissingRes = await fetch(`${base}/api/events/${qEv.id}`, {
         method: 'DELETE',
         headers: adminHeaders,
       })
       assert.equal(delMissingRes.status, 404)
+
+      // Clear History source filter: preview and delete only log events from nginx access log
+      const qEv2 = store.insertEvent({
+        ts: '2026-12-17T07:33:00Z',
+        query: 'SELECT 1',
+        prediction: 0,
+        confidence: 0.01,
+        verdict: 'Normal',
+        attack_type: null,
+        source_ip: '203.0.113.11',
+        method: 'POST',
+        path: '/scan',
+        user_agent: 'Agent',
+        country: 'US',
+        region: null,
+        city: null,
+        lat: null,
+        lon: null,
+        source: 'scanner',
+        alerted: 0,
+        detector: 'default-logistic',
+        log_line: null,
+      })
+
+      const badClearPreview = await fetch(`${base}/api/preferences/clear/preview`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...adminHeaders },
+        body: JSON.stringify({
+          clearAll: false,
+          events: { enabled: true, filter: { sources: ['bad\nkey'] } },
+        }),
+      })
+      assert.equal(badClearPreview.status, 400)
+
+      const clearPreviewRes = await fetch(`${base}/api/preferences/clear/preview`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...adminHeaders },
+        body: JSON.stringify({
+          clearAll: false,
+          events: {
+            enabled: true,
+            filter: { verdict: 'all', alerted: 'all', sources: ['log:/var/log/nginx/access.log'] },
+          },
+        }),
+      })
+      assert.equal(clearPreviewRes.status, 200)
+      const clearPreviewJson = (await clearPreviewRes.json()) as {
+        items: Array<{ category: string; count: number; filterSummary: string }>
+      }
+      assert.equal(clearPreviewJson.items[0].category, 'events')
+      assert.equal(clearPreviewJson.items[0].count, 1)
+      assert.match(clearPreviewJson.items[0].filterSummary, /Sources:.*access\.log/)
+
+      const clearExecRes = await fetch(`${base}/api/preferences/clear`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...adminHeaders },
+        body: JSON.stringify({
+          clearAll: false,
+          events: {
+            enabled: true,
+            filter: { verdict: 'all', alerted: 'all', sources: ['log:/var/log/nginx/access.log'] },
+          },
+        }),
+      })
+      assert.equal(clearExecRes.status, 200)
+      const clearExecJson = (await clearExecRes.json()) as { cleared: { events: number } }
+      assert.equal(clearExecJson.cleared.events, 1)
+      assert.equal(store.getEventById(logEv.id), null)
+      assert.ok(store.getEventById(qEv2.id))
     } finally {
       stopMonitors()
       await new Promise<void>((resolve) => server.close(() => resolve()))

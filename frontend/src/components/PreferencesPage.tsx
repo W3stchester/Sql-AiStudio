@@ -49,6 +49,7 @@ interface EventsFilterDraft {
   alerted: 'all' | 'alerted' | 'unalerted'
   from: string
   until: string
+  sources: string[]
 }
 
 interface ConnectionFilterDraft {
@@ -151,6 +152,7 @@ const DEFAULT_EVENTS_FILTER: EventsFilterDraft = {
   alerted: 'all',
   from: '',
   until: '',
+  sources: [],
 }
 
 const DEFAULT_CONNECTIONS_FILTER: ConnectionFilterDraft = {
@@ -183,7 +185,7 @@ function dateInputToIso(value: string, endOfDay: boolean): string | null {
 }
 
 function hasEventsFilter(f: EventsFilterDraft): boolean {
-  return f.verdict !== 'all' || f.alerted !== 'all' || Boolean(f.from) || Boolean(f.until)
+  return f.verdict !== 'all' || f.alerted !== 'all' || Boolean(f.from) || Boolean(f.until) || f.sources.length > 0
 }
 
 function hasConnectionsFilter(f: ConnectionFilterDraft): boolean {
@@ -200,6 +202,7 @@ function serializeEventsFilter(f: EventsFilterDraft) {
     alerted: f.alerted,
     from: dateInputToIso(f.from, false),
     until: dateInputToIso(f.until, true),
+    ...(f.sources.length > 0 ? { sources: f.sources } : {}),
   }
 }
 
@@ -290,6 +293,8 @@ export default function PreferencesPage({
     log_sources: false,
   })
   const [clearEventsFilter, setClearEventsFilter] = useState<EventsFilterDraft>(DEFAULT_EVENTS_FILTER)
+  const [clearSourceMenuOpen, setClearSourceMenuOpen] = useState(false)
+  const clearSourceMenuRootRef = useRef<HTMLDivElement>(null)
   const [clearConnFilter, setClearConnFilter] = useState<ConnectionFilterDraft>(DEFAULT_CONNECTIONS_FILTER)
   const [clearBackupsFilter, setClearBackupsFilter] = useState<BackupsFilterDraft>(DEFAULT_BACKUPS_FILTER)
   const [clearPreviewLoading, setClearPreviewLoading] = useState(false)
@@ -341,21 +346,33 @@ export default function PreferencesPage({
   }
 
   useEffect(() => {
-    if (activeSection !== 'telemetry-scope') return
+    if (activeSection !== 'telemetry-scope' && activeSection !== 'clear-history') return
     const controller = new AbortController()
     void refreshScopeSources(controller.signal)
     return () => controller.abort()
   }, [activeSection])
 
   useEffect(() => {
-    if (!scopeMenuOpen) return
+    if (!clearCategories.events || activeSection !== 'clear-history') {
+      setClearSourceMenuOpen(false)
+    }
+  }, [clearCategories.events, activeSection])
+
+  useEffect(() => {
+    if (!scopeMenuOpen && !clearSourceMenuOpen) return
     const handlePointerDown = (event: PointerEvent) => {
-      if (!scopeMenuRootRef.current?.contains(event.target as Node)) {
+      if (scopeMenuOpen && !scopeMenuRootRef.current?.contains(event.target as Node)) {
         setScopeMenuOpen(false)
+      }
+      if (clearSourceMenuOpen && !clearSourceMenuRootRef.current?.contains(event.target as Node)) {
+        setClearSourceMenuOpen(false)
       }
     }
     const handleKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.key === 'Escape') setScopeMenuOpen(false)
+      if (event.key === 'Escape') {
+        setScopeMenuOpen(false)
+        setClearSourceMenuOpen(false)
+      }
     }
     document.addEventListener('pointerdown', handlePointerDown)
     window.addEventListener('keydown', handleKeyDown)
@@ -363,7 +380,53 @@ export default function PreferencesPage({
       document.removeEventListener('pointerdown', handlePointerDown)
       window.removeEventListener('keydown', handleKeyDown)
     }
-  }, [scopeMenuOpen])
+  }, [scopeMenuOpen, clearSourceMenuOpen])
+
+  const clearSourceOptions = useMemo(() => {
+    const map = new Map<string, TelemetrySourceOption>()
+    for (const s of scopeSources) map.set(s.id, s)
+    if (!map.has('query_scan')) {
+      map.set('query_scan', {
+        id: 'query_scan',
+        label: 'Query Scan',
+        sublabel: 'Manual & API query scans',
+        kind: 'query_scan',
+        count: 0,
+      })
+    }
+    for (const id of clearEventsFilter.sources) {
+      if (!map.has(id)) {
+        map.set(id, {
+          id,
+          label: id === 'query_scan' ? 'Query Scan' : id.replace(/^log:/, '').replace(/^log_name:/, ''),
+          kind: id === 'query_scan' ? 'query_scan' : 'log',
+          count: 0,
+        })
+      }
+    }
+    return Array.from(map.values())
+  }, [scopeSources, clearEventsFilter.sources])
+
+  const clearSourceSummaryText = useMemo(() => {
+    if (clearEventsFilter.sources.length === 0) {
+      return `All sources (${clearSourceOptions.length || 1})`
+    }
+    if (clearEventsFilter.sources.length === 1) {
+      const match = clearSourceOptions.find((s) => s.id === clearEventsFilter.sources[0])
+      return match?.label || clearEventsFilter.sources[0]
+    }
+    return `${clearEventsFilter.sources.length} sources selected`
+  }, [clearEventsFilter.sources, clearSourceOptions])
+
+  function toggleClearEventSource(sourceId: string) {
+    setClearEventsFilter((prev) => {
+      const exists = prev.sources.includes(sourceId)
+      return {
+        ...prev,
+        sources: exists ? prev.sources.filter((id) => id !== sourceId) : [...prev.sources, sourceId],
+      }
+    })
+  }
 
   const scopeEmpty = Array.isArray(draftScope) && draftScope.length === 0
   const scopeDirty = useMemo(() => {
@@ -777,9 +840,11 @@ export default function PreferencesPage({
         log_sources: false,
       })
       setClearEventsFilter(DEFAULT_EVENTS_FILTER)
+      setClearSourceMenuOpen(false)
       setClearConnFilter(DEFAULT_CONNECTIONS_FILTER)
       setClearBackupsFilter(DEFAULT_BACKUPS_FILTER)
       setScheduledRefreshKey((v) => v + 1)
+      void refreshScopeSources()
       onDataChanged()
       toast.success(
         'Selected data cleared',
@@ -1688,6 +1753,70 @@ export default function PreferencesPage({
                   )}
 
                   <div className="pref-subfilter-grid" data-inactive={!clearCategories.events}>
+                    <div className="form-field pref-subfilter-source" ref={clearSourceMenuRootRef}>
+                      <span>Event source</span>
+                      <div className="pref-scope-dropdown">
+                        <button
+                          type="button"
+                          className="recipient-select-trigger pref-scope-trigger"
+                          aria-label="Clear event source filter"
+                          aria-haspopup="menu"
+                          aria-expanded={clearSourceMenuOpen}
+                          disabled={!clearCategories.events}
+                          onClick={() => setClearSourceMenuOpen((prev) => !prev)}
+                        >
+                          <SlidersHorizontal size={13} aria-hidden="true" />
+                          <span>{clearSourceSummaryText}</span>
+                          <ChevronDown size={13} aria-hidden="true" />
+                        </button>
+                        {clearSourceMenuOpen && clearCategories.events && (
+                          <div className="choice-list pref-scope-menu" role="menu" aria-label="Clear History event sources">
+                            <button
+                              type="button"
+                              role="menuitemcheckbox"
+                              aria-checked={clearEventsFilter.sources.length === 0}
+                              className="recipient-multi-item recipient-multi-all"
+                              data-selected={clearEventsFilter.sources.length === 0}
+                              onClick={() => setClearEventsFilter((p) => ({ ...p, sources: [] }))}
+                            >
+                              <span className="export-check" aria-hidden="true">
+                                {clearEventsFilter.sources.length === 0 && <Check size={11} strokeWidth={2.8} />}
+                              </span>
+                              <span className="recipient-multi-copy">
+                                <strong>All sources</strong>
+                                <small>Query Scan &amp; all log files</small>
+                              </span>
+                            </button>
+                            <div className="recipient-multi-divider" role="separator" />
+                            {clearSourceOptions.map((src) => {
+                              const checked = clearEventsFilter.sources.includes(src.id)
+                              return (
+                                <button
+                                  type="button"
+                                  key={src.id}
+                                  role="menuitemcheckbox"
+                                  aria-checked={checked}
+                                  className="recipient-multi-item"
+                                  data-selected={checked}
+                                  onClick={() => toggleClearEventSource(src.id)}
+                                >
+                                  <span className="export-check" aria-hidden="true">
+                                    {checked && <Check size={11} strokeWidth={2.8} />}
+                                  </span>
+                                  <span className="recipient-multi-copy">
+                                    <strong>{src.label}</strong>
+                                    {src.sublabel && <small className="mono">{src.sublabel}</small>}
+                                  </span>
+                                  <span className="pref-scope-count tabular-nums">
+                                    {thousands(src.count)}
+                                  </span>
+                                </button>
+                              )
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    </div>
                     <div className="form-field">
                       <span>Verdict</span>
                       <ChoiceMenu
