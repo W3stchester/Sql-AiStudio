@@ -4,7 +4,7 @@ import {
   Gauge, Globe2, LayoutDashboard, Loader2, Lock, LogOut, Menu, Plug, Radio, RefreshCw,
   ScanLine, Server, Settings2, Shield, ShieldAlert, ShieldCheck, SlidersHorizontal, Trash2, Users,
 } from 'lucide-react'
-import { deleteEvent, getAlertDelivery, getEvents, getHealth, getStats, postScan } from './lib/api'
+import { deleteEvent, getAlertDelivery, getEvents, getHealth, getStats, postExplainQuery, postScan } from './lib/api'
 import { fetchAuthStatus, logoutAuth, type AuthUser } from './lib/auth'
 import {
   fetchLogoutActivitySnapshot,
@@ -24,12 +24,13 @@ import AuthGate from './components/AuthGate'
 import Trend from './components/Trend'
 import Dialog from './components/Dialog'
 import EventLog, { Verdict } from './components/EventLog'
+import ExplainabilityView from './components/ExplainabilityView'
 import ModelStatusCard from './components/ModelStatusCard'
 import SourceFlag, { countryName } from './components/SourceFlag'
 import AlertToast from './components/AlertToast'
 import ToastViewport from './components/ToastViewport'
 import { PageSkeleton } from './components/Skeleton'
-import type { AlertDeliveryJob, NotificationsSection, PreferencesSection, ScanEvent } from './types'
+import type { AlertDeliveryJob, NotificationsSection, PreferencesSection, QueryExplanation, ScanEvent } from './types'
 
 type Mode = 'auto' | 'live' | 'sample'
 const MODE_STORAGE_KEY = 'sql-sniffer-mode'
@@ -195,12 +196,41 @@ export default function App() {
   const [scanVersion, setScanVersion] = useState(0)
   const [modal, setModal] = useState<Modal>(null)
   const [selected, setSelected] = useState<ScanEvent | null>(null)
+  const [selectedExplanation, setSelectedExplanation] = useState<QueryExplanation | null>(null)
+  const [explanationLoading, setExplanationLoading] = useState(false)
   const [confirmDeleteEventId, setConfirmDeleteEventId] = useState<number | null>(null)
   const [deletingEventId, setDeletingEventId] = useState<number | null>(null)
   const [query, setQuery] = useState('')
   const [result, setResult] = useState<ScanEvent | null>(null)
   const [busy, setBusy] = useState(false)
   const [alertDelivery, setAlertDelivery] = useState<AlertDeliveryJob | null>(null)
+
+  useEffect(() => {
+    if (modal !== 'event' || !selected) {
+      setSelectedExplanation(null)
+      setExplanationLoading(false)
+      return
+    }
+    if (selected.explainability) {
+      setSelectedExplanation(selected.explainability)
+      setExplanationLoading(false)
+      return
+    }
+    const controller = new AbortController()
+    setExplanationLoading(true)
+    setSelectedExplanation(null)
+    postExplainQuery(selected.query, controller.signal)
+      .then((res) => {
+        if (!controller.signal.aborted) setSelectedExplanation(res)
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setSelectedExplanation(null)
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setExplanationLoading(false)
+      })
+    return () => controller.abort()
+  }, [modal, selected])
 
   const liveStats = stats.data
   const showSample = mode === 'sample' || (mode === 'auto' && (liveStats?.totals.requests === 0 || (!liveStats && !!(stats.error || health.error))))
@@ -863,13 +893,21 @@ export default function App() {
                       </div>
                       <ul className="legend">
                         {chartTypes.length ? (
-                          chartTypes.map((item, index) => (
-                            <li key={item.type}>
-                              <i style={{ background: palette[index] }} />
-                              <span title={item.type}>{item.type}</span>
-                              <b><AnimatedNumber value={item.count} format={(n) => thousands(Math.round(n))} duration={460} resetKey={animKey} /></b>
-                            </li>
-                          ))
+                          chartTypes.map((item, index) => {
+                            const compactLabel =
+                              item.type === 'Tautology / Auth Bypass'
+                                ? 'Tautology'
+                                : item.type === 'Generic / Obfuscated'
+                                  ? 'Generic / Obf.'
+                                  : item.type
+                            return (
+                              <li key={item.type}>
+                                <i style={{ background: palette[index] }} />
+                                <span title={item.type}>{compactLabel}</span>
+                                <b><AnimatedNumber value={item.count} format={(n) => thousands(Math.round(n))} duration={460} resetKey={animKey} /></b>
+                              </li>
+                            )
+                          })
                         ) : (
                           <li className="legend-empty">No attack types yet</li>
                         )}
@@ -979,6 +1017,7 @@ export default function App() {
                     events={allEvents}
                     loading={historyLoading}
                     animKey={animKey}
+                    readOnly={!isSuperadmin}
                     restorePlaybook={!navigated.current}
                     onSelectEvent={(ev) => {
                       setSelected(ev)
@@ -1164,20 +1203,35 @@ export default function App() {
             />
             <p className="query-shortcuts" id="query-shortcuts">Enter to scan - Shift+Enter for a new line</p>
             {result && (
-              <div className="scan-result" role="status">
-                <Verdict event={result} />
-                <span className="mono">Risk score: {(100 * result.confidence).toFixed(2)}%</span>
-                {result.attack_type && <span>{result.attack_type}</span>}
-                <button
-                  type="button"
-                  className="secondary-button scan-result-download"
-                  onClick={() => downloadSingleScanResult(result)}
-                  title="Download scan verdict as JSON"
-                >
-                  <Download size={13} aria-hidden="true" />
-                  JSON
-                </button>
-              </div>
+              <>
+                <div className="scan-result" role="status">
+                  <div className="scan-result-main">
+                    <div className="scan-result-top">
+                      <Verdict event={result} />
+                      <span className="mono">Risk: {(100 * result.confidence).toFixed(2)}%</span>
+                      {result.attack_type && (
+                        <>
+                          <span className="scan-sep" aria-hidden="true">·</span>
+                          <span>{result.attack_type}</span>
+                        </>
+                      )}
+                    </div>
+                    {result.source_ip_blocked && (
+                      <span className="xai-blocked-note">Source IP is currently on the temporary blocklist.</span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    className="secondary-button scan-result-download"
+                    onClick={() => downloadSingleScanResult(result)}
+                    title="Download scan verdict as JSON"
+                  >
+                    <Download size={13} aria-hidden="true" />
+                    JSON
+                  </button>
+                </div>
+                <ExplainabilityView explanation={result.explainability} compact />
+              </>
             )}
             {!isSuperadmin && (
               <p className="lab-note">
@@ -1216,12 +1270,22 @@ export default function App() {
               </div>
               <div><dt>Request</dt><dd className="mono">{selected.method} {selected.path}</dd></div>
               <div><dt>Recorded</dt><dd>{absoluteTime(selected.ts)} - Tehran</dd></div>
-              <div><dt>Attack type</dt><dd>{selected.attack_type || 'None assigned'}</dd></div>
+              <div>
+                <dt>Attack type</dt>
+                <dd>
+                  {selected.attack_type || 'None assigned'}
+                  {selected.attack_type && (
+                    <span className="details-subnote"> (rule tag)</span>
+                  )}
+                </dd>
+              </div>
               <div><dt>Alert</dt><dd>{selected.alerted ? 'Sent' : 'Not sent'}</dd></div>
               <div><dt>Origin / Source</dt><dd>{resolveEventOrigin(selected)}</dd></div>
               {selected.domain && <div><dt>Domain / Site</dt><dd className="mono">{selected.domain}</dd></div>}
               {selected.log_path && <div className="details-span-2"><dt>Log file path</dt><dd className="mono">{selected.log_path}</dd></div>}
             </dl>
+
+            <ExplainabilityView explanation={selectedExplanation} loading={explanationLoading} />
 
             <div className="dialog-actions event-details-actions">
               {isSuperadmin && selected.source !== 'sample' && Number.isInteger(Number(selected.id)) && Number(selected.id) >= 1 && (

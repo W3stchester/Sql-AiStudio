@@ -91,6 +91,9 @@ export interface DetectionResult {
   confidence: number
   verdict: 'Suspicious' | 'Normal'
   attack_type: string | null
+  attack_type_method?: string
+  normalized_query?: string
+  normalization_changed?: boolean
   detector: string
 }
 

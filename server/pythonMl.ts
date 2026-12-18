@@ -16,7 +16,26 @@ export interface PythonEngineInfo {
   python_version: string | null
   backend: string
   sklearn_available: boolean
+  sklearn_version?: string | null
+  attack_type_method?: string
   pid?: number
+}
+
+export interface TokenContribution {
+  token: string
+  weight: number
+  direction: 'suspicious' | 'benign'
+}
+
+export interface QueryExplanation {
+  method: string
+  note: string
+  attack_type_method: string
+  normalized_query: string
+  normalization_changed: boolean
+  obfuscation_flags: string[]
+  matched_rules: string[]
+  contributions: TokenContribution[]
 }
 
 interface PendingRequest {
@@ -186,6 +205,8 @@ export class PythonMlBridge {
         python_version: typeof res.python_version === 'string' ? res.python_version : null,
         backend: typeof res.backend === 'string' ? res.backend : 'python-stdlib',
         sklearn_available: Boolean(res.sklearn_available),
+        sklearn_version: typeof res.sklearn_version === 'string' ? res.sklearn_version : null,
+        attack_type_method: typeof res.attack_type_method === 'string' ? res.attack_type_method : 'post-detection-rule-tagging',
         pid: typeof res.pid === 'number' ? res.pid : undefined,
       }
       this.cachedInfo = info
@@ -223,6 +244,42 @@ export class PythonMlBridge {
     } catch {
       return queries.map((q) => detectWithDefault(q, baseDir))
     }
+  }
+
+  async explainQuery(query: string, topK = 8): Promise<QueryExplanation> {
+    const clean = String(query ?? '')
+    if (!this.isScriptAvailable() || this.stopped) {
+      return {
+        method: 'indicator-fallback',
+        note: 'Python ML engine unavailable; showing basic query normalization only.',
+        attack_type_method: 'post-detection-rule-tagging',
+        normalized_query: clean.trim().toLowerCase(),
+        normalization_changed: clean.trim().toLowerCase() !== clean,
+        obfuscation_flags: [],
+        matched_rules: [],
+        contributions: [],
+      }
+    }
+    try {
+      const res = await this.callWorker({ op: 'explain', query: clean, top_k: topK }, 15_000)
+      return res.explanation as QueryExplanation
+    } catch {
+      return {
+        method: 'indicator-fallback',
+        note: 'Explainability worker unavailable; fallback summary returned.',
+        attack_type_method: 'post-detection-rule-tagging',
+        normalized_query: clean.trim().toLowerCase(),
+        normalization_changed: clean.trim().toLowerCase() !== clean,
+        obfuscation_flags: [],
+        matched_rules: [],
+        contributions: [],
+      }
+    }
+  }
+
+  async runResearchBenchmark(): Promise<Record<string, unknown>> {
+    const res = await this.callWorker({ op: 'research_benchmark' }, 180_000)
+    return res.research as Record<string, unknown>
   }
 
   async scoreQueries(model: PortableModel, queries: string[]): Promise<number[]> {

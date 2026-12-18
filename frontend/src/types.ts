@@ -81,6 +81,11 @@ export interface ScanEvent {
   log_path?: string | null
   domain?: string | null
   alert_delivery?: AlertDeliveryJob | null
+  attack_type_method?: string
+  normalized_query?: string
+  normalization_changed?: boolean
+  explainability?: QueryExplanation | null
+  source_ip_blocked?: boolean
 }
 
 export interface EventsResponse {
@@ -278,5 +283,179 @@ export interface ActiveJobsSummary {
     }>
   }
 }
+
+export interface TokenContribution {
+  token: string
+  weight: number
+  direction: 'suspicious' | 'benign'
+}
+
+export interface QueryExplanation {
+  method: string
+  note: string
+  attack_type_method: string
+  normalized_query: string
+  normalization_changed: boolean
+  obfuscation_flags: string[]
+  matched_rules: string[]
+  contributions: TokenContribution[]
+}
+
+export interface ThresholdMetrics {
+  threshold: number
+  accuracy: number
+  precision: number
+  recall: number
+  f1: number
+  fpr: number
+  fnr: number
+  confusion: ConfusionMatrix
+}
+
+export interface ResearchModelMetrics {
+  id: string
+  name: string
+  kind: 'rule-based' | 'ml'
+  accuracy: number
+  precision: number
+  recall: number
+  f1: number
+  fpr: number
+  fnr: number
+  roc_auc: number
+  pr_auc: number
+  confusion: ConfusionMatrix
+  latency_ms: number
+  model_size_kb: number
+  cv_5fold: {
+    mean_accuracy: number
+    std_accuracy: number
+    mean_f1: number
+    std_f1: number
+    mean_roc_auc: number
+    std_roc_auc: number
+  } | null
+  roc_curve: Array<{ fpr: number; tpr: number; threshold: number }>
+  pr_curve: Array<{ recall: number; precision: number; threshold: number }>
+  thresholds: ThresholdMetrics[]
+  recommended_threshold: ThresholdMetrics
+}
+
+export interface ResearchBenchmark {
+  generated_at: string
+  backend: string
+  sklearn_version: string | null
+  python_version: string | null
+  runtime?: {
+    engine: string
+    python_version: string | null
+    backend: string
+    sklearn_available: boolean
+    sklearn_version?: string | null
+    attack_type_method?: string
+  }
+  dataset: {
+    file: string
+    raw_rows: number
+    unique_rows: number
+    duplicates_removed: number
+    train_rows: number
+    test_rows: number
+    split: string
+  }
+  models: ResearchModelMetrics[]
+  obfuscation: {
+    suite_size: number
+    attack_samples: number
+    benign_samples: number
+    clean_test_raw: ThresholdMetrics
+    clean_test_normalized: ThresholdMetrics
+    suite_regex_raw: ThresholdMetrics
+    suite_regex_normalized: ThresholdMetrics
+    suite_ml_raw: ThresholdMetrics
+    suite_ml_normalized: ThresholdMetrics
+    by_category: Array<{
+      category: string
+      label: 0 | 1
+      samples: number
+      regex_raw: number
+      regex_normalized: number
+      ml_raw: number
+      ml_normalized: number
+    }>
+    samples: Array<{
+      query: string
+      normalized: string
+      label: 0 | 1
+      category: string
+      regex_raw: number
+      ml_raw: number
+      ml_normalized: number
+    }>
+  }
+  attack_type_disclosure: {
+    method: string
+    summary: string
+    distribution: ByType[]
+    rule_count: number
+  }
+  prevention_note: string
+}
+
+export interface BlockedIpEntry {
+  ip: string
+  reason: string
+  created_at: string
+  expires_at: string
+  ttl_minutes: number
+  blocked_hits: number
+  created_by: string
+}
+
+export interface WafRuleBundle {
+  generated_at: string
+  active_blocks: number
+  nginx: string
+  modsecurity: string
+  prevention_note: string
+}
+
+export interface LabCaseResult {
+  id: string
+  label: string
+  category: string
+  method: string
+  path: string
+  source_ip: string
+  input: string
+  expected_prediction: 0 | 1
+  prediction: 0 | 1
+  confidence: number
+  verdict: string
+  attack_type: string | null
+  attack_type_method: string
+  normalized_query: string
+  action_taken: 'allowed' | 'flagged' | 'blocked_by_ip_rule'
+  parameterized_rows_returned: number
+  matched_expected: boolean
+  top_tokens: TokenContribution[]
+  latency_ms: number
+}
+
+export interface LabRunReport {
+  executed_at: string
+  sandbox_engine: string
+  prevention_mode: string
+  total_cases: number
+  passed_cases: number
+  attack_cases: number
+  attacks_caught: number
+  benign_cases: number
+  false_positives: number
+  blocked_repeat_hits: number
+  cases: LabCaseResult[]
+  summary_note: string
+}
+
 
 

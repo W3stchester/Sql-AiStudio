@@ -4,6 +4,7 @@ import type { ByType, ScanEvent, StatsResponse } from '../types'
 import { absoluteTime, tehranClock, thousands } from '../lib/format'
 import { animateValue } from '../lib/motion'
 import { isHalfHourSeries } from '../lib/trendUtils'
+import MitigationPanel from './MitigationPanel'
 import { PostureGaugeSkeleton, TableSkeleton } from './Skeleton'
 
 type Snapshot = Omit<StatsResponse, 'model'>
@@ -13,6 +14,7 @@ interface ThreatProps {
   events: ScanEvent[]
   loading: boolean
   animKey?: string
+  readOnly?: boolean
   onSelectEvent?: (event: ScanEvent) => void
 }
 
@@ -296,6 +298,7 @@ export default function ThreatResponse({
   events,
   loading,
   animKey,
+  readOnly = false,
   restorePlaybook,
   onSelectEvent,
 }: ThreatProps & { restorePlaybook: boolean }) {
@@ -304,8 +307,8 @@ export default function ThreatResponse({
     <section className="panel extra-panel threat-section" id="response" aria-label="Threat response">
       <div className="section-head">
         <div>
-          <h2>Threat response</h2>
-          <p>Live posture score, interactive threat timeline, and recommended countermeasures.</p>
+          <h2>Posture &amp; countermeasures</h2>
+          <p>Live posture score, interactive threat timeline, temporary IP blocks, and WAF rule export.</p>
         </div>
         <ShieldAlert size={18} />
       </div>
@@ -327,6 +330,10 @@ export default function ThreatResponse({
         <div className="threat-cell threat-cell-wide">
           <h3>Response playbook</h3>
           <Playbook snapshot={snapshot} restore={restorePlaybook} />
+        </div>
+        <div className="threat-cell threat-cell-wide">
+          <h3>Mitigation &amp; WAF rules</h3>
+          <MitigationPanel readOnly={readOnly} />
         </div>
       </div>
     </section>

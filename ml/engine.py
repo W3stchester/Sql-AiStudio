@@ -27,15 +27,26 @@ from ml.model_lab import (  # noqa: E402
     train_model,
     validate_model,
 )
+from ml.normalize import normalize_query  # noqa: E402
 from ml.preprocess import HAS_SKLEARN  # noqa: E402
+from ml.research import ATTACK_TYPE_METHOD, explain_query, run_research_benchmark  # noqa: E402
 
 
 def _runtime_info() -> dict[str, Any]:
+    sklearn_version = None
+    if HAS_SKLEARN:
+        try:
+            import sklearn  # type: ignore
+            sklearn_version = sklearn.__version__
+        except Exception:
+            sklearn_version = None
     return {
         "engine": "python",
         "python_version": platform.python_version(),
         "backend": "scikit-learn" if HAS_SKLEARN else "python-stdlib",
         "sklearn_available": HAS_SKLEARN,
+        "sklearn_version": sklearn_version,
+        "attack_type_method": ATTACK_TYPE_METHOD,
         "pid": os.getpid(),
     }
 
@@ -48,13 +59,26 @@ def _handle_request(req: dict[str, Any]) -> dict[str, Any]:
     if op == "detect_default":
         query = str(req.get("query") or "")
         base_dir = str(req.get("base_dir") or ROOT_DIR)
-        return {"ok": True, "result": detect_with_default(query, base_dir)}
+        result = detect_with_default(query, base_dir)
+        norm = normalize_query(query)
+        result["attack_type_method"] = ATTACK_TYPE_METHOD
+        result["normalized_query"] = norm["normalized"]
+        result["normalization_changed"] = norm["changed"]
+        return {"ok": True, "result": result}
 
     if op == "detect_default_batch":
         queries = [str(q) for q in (req.get("queries") or [])]
         base_dir = str(req.get("base_dir") or ROOT_DIR)
         results = [detect_with_default(q, base_dir) for q in queries]
         return {"ok": True, "results": results}
+
+    if op == "explain":
+        query = str(req.get("query") or "")
+        top_k = max(1, min(16, int(req.get("top_k") or 8)))
+        return {"ok": True, "explanation": explain_query(query, top_k=top_k)}
+
+    if op == "research_benchmark":
+        return {"ok": True, "research": run_research_benchmark()}
 
     if op == "score":
         model = validate_model(req.get("model"))

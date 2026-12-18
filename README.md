@@ -1,272 +1,181 @@
 <div align="center">
 
-# 🛡️ SQL-Sniffer
+# SQL-Sniffer
 
-### Machine-Learning Intrusion Detection System for SQL Injection Attacks
+### Machine-Learning SQL Injection Detection, Evaluation & Mitigation Dashboard
 
-*Real-time detection · email alerting · live monitoring dashboard*
-
-Built with **Python + scikit-learn** (logistic regression) and a **React** dashboard,
-served by **Flask**. Reproduces and **improves on** the bachelor thesis
-*"Machine Learning-Based Intrusion Detection System for Detecting SQL Injection
-Attacks in Web Applications"* (Alqaiyas Qasim Al Sulaimi, German University of
-Technology in Oman).
+*Real-time Node/Express + TypeScript API · React/Vite dashboard · Python `scikit-learn` ML worker*
 
 </div>
 
 ---
 
-## ✨ What it does
+## Overview
 
-SQL-Sniffer inspects incoming web requests, classifies each query as **malicious**
-or **benign** with a trained logistic-regression model, **records** every
-detection, **alerts** administrators by email in real time, and visualizes the
-threat landscape on a live **dashboard** — exactly the system described in the
-thesis, rebuilt as a modern, runnable product.
+SQL-Sniffer inspects HTTP query strings and web access logs to detect SQL injection attacks using machine learning, explain *why* a query was flagged, benchmark ML detectors rigorously against a traditional Regex/WAF baseline, and provide operational defense-in-depth controls (temporary IP blocking and Nginx/ModSecurity WAF rule export).
 
-- 🧠 **Accurate ML detection** — logistic regression over SQL-aware word + character n-grams.
-- ⚡ **Real-time** — inline API detection **and** a thesis-faithful `tail -f` access-log monitor.
-- 📧 **Email alerts** — Gmail SMTP alert with timestamp, source IP, **geolocation**, attack type, and payload.
-- 📊 **Live dashboard** — KPIs, threat timeline, attack-type breakdown, top source IPs, geographic spread, and a live detection feed.
-- 🔬 **Interactive scanner** — paste any query and get an instant verdict + confidence.
-- 🍎 **Clone-and-run on macOS** — model and dashboard are pre-built; only `pip install` is required.
+> **Important prevention note:** ML detection, IP blocking, and WAF rules act as **defense-in-depth (IDS/IPS)**. True root-cause prevention of SQL injection inside application code always requires **parameterized queries / prepared statements**.
 
 ---
 
-## 📈 Results — it beats the thesis baseline
-
-| Metric | Thesis Exp 1 | **SQL-Sniffer Exp 1** | Thesis Exp 2 | **SQL-Sniffer Exp 2 (full)** | **SQL-Sniffer Exp 2 (honest unseen)** |
-|---|---|---|---|---|---|
-| Accuracy | 99.08% | **99.71%** | 84.51% | **92.36%** | **90.35%** |
-| Precision | 99.03% | **99.96%** | 79.04% | **98.74%** | **98.49%** |
-| Recall | 98.47% | **99.25%** | 95.88% | 86.52% | 84.23% |
-| F1 | 98.75% | **99.60%** | 86.65% | **92.23%** | **90.80%** |
-
-- **Experiment 1** = held-out 20% of `Modified_SQL_Dataset.csv` (~30.9k rows).
-- **Experiment 2** = generalisation to `clean_sql_dataset.csv` (~148k rows). Because the training set is ~entirely contained in this file, we also report **unseen-only** — the honest generalisation number — which still **beats the thesis's 84.51% by ~6 points**.
-
-> Numbers are produced by `python ml/train_model.py` and stored in
-> [`ml/artifacts/metrics.json`](ml/artifacts/metrics.json). See [`docs/MODEL.md`](docs/MODEL.md).
-
----
-
-## 🚀 Quick start (macOS)
-
-```bash
-git clone <your-repo-url> sql-sniffer
-cd sql-sniffer
-
-./run.sh           # creates venv, installs deps, starts the server
-```
-
-Then open **http://127.0.0.1:5000**.
-
-Generate some live traffic in a second terminal:
-
-```bash
-source .venv/bin/activate
-python backend/simulate_traffic.py 60 0.35     # 60 requests, ~35% attacks
-python backend/simulate_traffic.py loop        # continuous stream
-```
-
-> No build step needed: the React dashboard is pre-built into `frontend/dist/`
-> and the model is pre-trained in `ml/artifacts/`. Full guide:
-> [`docs/DEPLOYMENT_MAC.md`](docs/DEPLOYMENT_MAC.md).
-
-### Run locally on Windows
-
-In PowerShell, from the project root:
-
-```powershell
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe backend/geoip_update.py
-.\.venv\Scripts\python.exe backend/app.py
-```
-
-Open `http://127.0.0.1:5000`. In a second PowerShell window, run
-`.\.venv\Scripts\python.exe backend/simulate_traffic.py 60 0.35` to populate the dashboard.
-
-### Install as a service on Ubuntu
-
-From a complete project copy on Ubuntu 24.04 LTS with systemd:
-
-```bash
-sudo bash deploy/ubuntu/sqlsniffer install
-sqlsniffer status
-sqlsniffer health
-```
-
-The installer uses the bundled dashboard and model, creates a virtual environment,
-and starts a Gunicorn daemon as the dedicated `sqlsniffer` user. The daemon starts
-at boot. The dashboard listens on the server's loopback address by default. From
-your computer, run `ssh -N -L 5000:127.0.0.1:5000 user@server`, then open
-`http://127.0.0.1:5000/notifications/` for SMTP and Telegram settings.
-
-| Common command | Purpose |
-|---|---|
-| `sqlsniffer help` | List all commands |
-| `sudo sqlsniffer restart` | Restart after editing `/etc/sqlsniffer/sqlsniffer.env` |
-| `sudo sqlsniffer logs -f` | Follow service logs |
-| `sudo sqlsniffer update-geoip` | Download or refresh the IP location databases |
-| `sudo sqlsniffer upgrade /path/to/project` | Install updated code from a local project copy |
-| `sudo sqlsniffer uninstall` | Remove the service and code; keep settings and data |
-
-The Ubuntu installer keeps the live SQLite database at
-`/var/lib/sqlsniffer/data/sqlsniffer.db`. For custom deployments, set
-`SQL_SNIFFER_DB_PATH` to a persistent file and keep `SQL_SNIFFER_AUTH_PATH`
-on persistent storage too. Login sessions survive restarts and upgrades until
-their original 24-hour expiry or revocation. Sessions from releases that kept
-them in memory require one new sign-in. Downloadable application backups do
-not contain active sessions.
-
-If you watch an Apache or Nginx log, give the `sqlsniffer` user read access
-to the specific log and enough directory access to follow rotation, then start
-monitoring from **Log Sources**.
-
-### IP geolocation
-
-`python backend/geoip_update.py` downloads the current [IPLocate country database](https://github.com/iplocate/ip-address-databases)
-([CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)), extracts Iranian city and
-province ranges from the monthly [DB-IP City Lite database](https://db-ip.com/db/download/ip-to-city-lite)
-([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), and imports Iranian allocations from
-[RIPE NCC's delegated statistics](https://ftp.ripe.net/pub/stats/ripencc/).
-`./run.sh` checks for updates in the background on startup, and Vercel refreshes the bundled data
-on every build. Windows installations can rerun the update command at any time. Lookups use
-the downloaded files, so no event IP is sent to a lookup service.
-
-Public IPv4 and IPv6 are supported. Outside Iran, local lookups return a country when known;
-Vercel can also supply a city and region for its observed client IP. A location describes the
-network, can differ from a user's actual location, and can be unknown for VPNs and private IPs.
-
-### Log sources and Model Lab
-
-In **Log Sources**, select a readable Apache or Nginx combined access log,
-optionally enter a query parameter such as `q`, and start monitoring. The collector
-follows new lines, including after log rotation, and sends inspected requests
-to Recent Events. Standard paths are discovered automatically. For a custom
-path, set `ACCESS_LOG_PATH` or list approved file paths in
-`SQL_SNIFFER_LOG_SOURCES` (colon on Unix, semicolon on Windows). Give the collector
-service user read access rather than running the collector as root. Use a single
-persistent collector process. If the log is on another machine, run SQL-Sniffer
-there or mount the log read-only. Vercel cannot follow a host's access-log file.
-By default, log controls are available on the collector's loopback interface;
-set `SQL_SNIFFER_LOG_TOKEN` for authorized remote access over HTTPS, behind
-normal application authentication. Logs cover URL query parameters, not request bodies.
-
-In **Model & Preferences → Model Lab**, choose the active detector, compare built-in
-benchmarks, or train a named model with a UTF-8 CSV containing `Query,Label`.
-Use labels 0 (normal) and 1 (suspicious). Select 1–100% of the file,
-and select the first, last, or a reproducibly random slice when using less
-than 100%. Evaluate the unused rows or upload a separate CSV. Exact query matches
-with training, ignoring case and surrounding space, are excluded from testing.
-Files are capped at 16 MiB and 100,000 rows locally, or 2 MiB and 35,000 rows
-on the hosted version. Local runs, tests, and the active model use the same SQLite
-database as events; on Vercel, they are retained in that site's browser.
-To reproduce bundled benchmarks, run `python ml/train_defaults.py`.
-
-### Email alerts (optional)
-
-Edit `.env` (created from `.env.example` on first run) and set `ALERTS_ENABLED=true`
-with your Gmail address + a 16-char [App Password](https://myaccount.google.com/apppasswords).
-`.env` is **gitignored** — credentials are never committed.
-
-### Monitor a real web server (thesis-faithful)
-
-```bash
-python backend/monitor.py /var/log/apache2/access.log
-```
-
----
-
-## 🏗️ Architecture
+## Architecture
 
 ```mermaid
 flowchart LR
-    A["🌐 Web request / attacker"] -->|"POST /api/scan"| API["Flask API"]
-    A -->|access.log| LOG["📜 Apache access log"]
-    LOG -->|"tail -f"| MON["monitor.py"]
-    API --> DET["🧠 Detection<br/>vectorizer + LogisticRegression"]
-    MON --> DET
-    DET -->|malicious?| AL["📧 Email alert + geo"]
-    DET --> DB[("🗃️ SQLite events")]
-    DB --> DASH["📊 React dashboard"]
-    API --> DASH
+    U["Browser / API Client"] -->|"REST /api/*"| API["Node.js + Express + TypeScript (server/)"]
+    LOG["Apache / Nginx Access Log"] -->|"tail / discover"| API
+    API -->|"JSONL stdin/stdout"| PY["Python 3.11 + scikit-learn Worker (ml/)"]
+    API --> DB[("SQLite via node:sqlite")]
+    API --> LAB["Isolated :memory: SQLite E2E Lab"]
+    API --> ALERT["SMTP / Telegram Alerts"]
+    API --> UI["React + Vite + TypeScript Dashboard (frontend/)"]
 ```
 
-Two detection paths feed one event store and one dashboard:
-1. **Inline** — `POST /api/scan` (used by the dashboard scanner & the demo site).
-2. **Log monitor** — `backend/monitor.py` tails an access log with `tail -f`, exactly as in the thesis deployment.
-
-Details + the thesis 9-stage mapping: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+- **Backend (`server/`)**: Express + TypeScript REST server (`server.ts` / `server/app.ts`) using Node's built-in `node:sqlite`, session authentication with Superadmin/Viewer RBAC, background batch scanning & model training jobs, temporary IP blocklist enforcement, WAF rule generation, and an isolated in-memory E2E lab.
+- **ML Engine (`ml/`)**: Persistent Python worker (`ml/engine.py`) backed by **`scikit-learn`** (`LogisticRegression`, `LinearSVC`, `RandomForestClassifier`, `ComplementNB`, `HashingVectorizer`), with a pure-Python fallback if `scikit-learn` is missing.
+- **Frontend (`frontend/`)**: React 19 + TypeScript + Vite dashboard featuring live monitoring, Query Scan with token-level explainability, Threat Response with mitigation/WAF export, Model Lab with scientific evaluation curves & threshold tuning, Notifications, and Backups.
 
 ---
 
-## 📁 Project structure
+## Scientific Evaluation Results (`scikit-learn 1.2.1`)
 
+Generated reproducibly on **`Modified_SQL_Dataset.csv`** (`30,917` raw rows, **`30,844` unique rows**, `73` duplicates removed, stratified 80/20 split, `random_state=42`) via:
+
+```bash
+python3 ml/research.py
 ```
+
+### Baseline vs ML Models (threshold = `0.50`)
+
+| Detector | Accuracy | Precision | Recall | F1 | FPR | ROC-AUC | PR-AUC | 5-Fold CV (F1) | Latency |
+|---|---|---|---|---|---|---|---|---|---|
+| Regex / WAF Baseline | 59.52% | 46.98% | 79.99% | 59.19% | 52.34% | 0.7987 | 0.7375 | — | 0.015 ms |
+| Logistic Regression | 99.45% | 99.82% | 98.67% | 99.24% | 0.10% | 0.9980 | 0.9978 | 99.28% (±0.17) | 0.077 ms |
+| **Linear SVM** | **99.55%** | 99.78% | **98.98%** | **99.38%** | 0.13% | **0.9986** | **0.9986** | **99.46% (±0.12)** | 0.074 ms |
+| Complement Naive Bayes | 94.59% | 88.39% | 98.14% | 93.01% | 7.48% | 0.9949 | 0.9930 | 92.98% (±0.26) | 0.075 ms |
+| Random Forest | 99.16% | **99.91%** | 97.79% | 98.84% | **0.05%** | 0.9958 | 0.9953 | 98.86% (±0.24) | 0.133 ms |
+
+### Obfuscation Robustness & Normalization Ablation
+
+Evaluated on a balanced suite covering inline SQL comments (`UN/**/ION`), URL/double-URL encoding, mixed case/whitespace tricks, hex/`CHAR()` encoding, and benign lookalikes (e.g., `O'Reilly`):
+
+| Pipeline | Accuracy | Recall | FPR | F1 |
+|---|---|---|---|---|
+| Regex Baseline (Raw) | 94.44% | 95.83% | 8.33% | 95.83% |
+| Regex Baseline (Normalized) | 91.67% | 91.67% | 8.33% | 93.62% |
+| Logistic ML (Raw) | 63.89% | 45.83% | 0.00% | 62.86% |
+| **Logistic ML (Normalized)** | **94.44%** | **91.67%** | **0.00%** | **95.65%** |
+
+### Key Methodological Disclosures
+
+- **Attack-type labeling (`post-detection-rule-tagging`)**: Primary SQLi detection is binary ML classification. Attack categories (*Tautology*, *Union-based*, *Time-based Blind*, *Stacked Queries*, etc.) are assigned **after detection** via deterministic regex rules — **not** by a multi-class ML model.
+- **Explainability (XAI)**: Token & 2-gram contributions (`coef × tf-idf`) are computed from the compact interpretable linear model stored in `ml/artifacts/explain_vocab.json`, alongside query normalization diffs and obfuscation flags.
+- **Threshold tuning**: Full threshold sweeps (`0.30`–`0.95`) let operators inspect the Recall vs. False Positive Rate trade-off and pick a low-FPR operating point (`FPR ≤ 1%`).
+
+Artifacts are stored in [`ml/artifacts/research_metrics.json`](ml/artifacts/research_metrics.json) and [`ml/artifacts/explain_vocab.json`](ml/artifacts/explain_vocab.json).
+
+---
+
+## Project Structure
+
+```text
 sql-sniffer/
-├── ml/                     # ML pipeline
-│   ├── preprocess.py       #   loader + feature vectorizer
-│   ├── train_model.py      #   train + evaluate (exp1 & exp2)
-│   └── artifacts/          #   ML_model.pkl, vectorizer.joblib, metrics.json  (committed)
-├── backend/                # Flask app
-│   ├── app.py              #   API + serves the dashboard
-│   ├── detection.py        #   load model, detect(query)
-│   ├── database.py         #   SQLite event store + stats
-│   ├── monitor.py          #   tail -f log monitor (thesis-faithful)
-│   ├── alerts.py           #   SMTP and Telegram alerts
-│   ├── geoip.py            #   IP geolocation
-│   ├── accesslog.py        #   Apache log write + parse
-│   └── simulate_traffic.py #   demo traffic generator
-├── frontend/               # React + Vite + TS dashboard  (dist/ committed)
-├── data/                   # datasets (Modified_* = train, clean_* = eval)
-├── docs/                   # architecture, model, api, dataset, deployment
-├── config.py               # central configuration (.env driven)
-├── requirements.txt        # pinned Python deps
-├── setup.sh / run.sh       # macOS one-command setup & run
-└── .env.example            # config template (real .env is gitignored)
+├── server.ts                       # Production/dev Express entry point
+├── server/
+│   ├── app.ts                      # REST API, auth/RBAC, scan, model lab, mitigation & lab routes
+│   ├── auth.ts                     # Password hashing, sessions, rate limiter
+│   ├── store.ts                    # SQLite persistence (node:sqlite)
+│   ├── ml.ts                       # Shared ML validation, metrics & TS fallback
+│   ├── pythonMl.ts                 # Persistent JSONL bridge to Python ML engine
+│   ├── mitigation.ts               # Temporary IP blocklist & Nginx/ModSecurity WAF rule generator
+│   ├── labDemo.ts                  # Safe isolated :memory: SQLite E2E test lab
+│   ├── batchScan.ts / batchJobs.ts # Async CSV batch scanning jobs
+│   ├── trainingJobs.ts             # Background model training jobs
+│   ├── notifications.ts            # SMTP & Telegram alerts + delivery tracking
+│   ├── backups.ts / backupRestore.ts # Manual & scheduled backups
+│   └── *.test.ts                   # Backend unit & integration tests
+├── ml/
+│   ├── engine.py                   # JSONL worker & CLI (info, detect, explain, train, research)
+│   ├── model_lab.py                # scikit-learn training, scoring & evaluation
+│   ├── preprocess.py               # Tokenization, feature extraction & CSV loaders
+│   ├── normalize.py                # Bounded query normalizer & obfuscation benchmark suite
+│   ├── research.py                 # Baseline comparison, ROC/PR, 5-fold CV, threshold sweep & XAI
+│   ├── requirements.txt            # Python ML dependencies
+│   └── artifacts/                  # metrics.json, model_lab.json, research_metrics.json, explain_vocab.json
+├── frontend/
+│   ├── src/App.tsx                 # Main dashboard shell, Query Scan & Event Details modals
+│   ├── src/components/
+│   │   ├── ModelLab.tsx            # Model selection, training & testing
+│   │   ├── MlResearchPanel.tsx     # Baseline table, ROC/PR SVG charts, threshold tuning, ablation & E2E lab
+│   │   ├── ExplainabilityView.tsx  # Token attribution bars & normalized query diff
+│   │   ├── Threat.tsx              # Posture gauge, threat timeline & response playbook
+│   │   ├── MitigationPanel.tsx     # Temporary IP blocklist & WAF/Nginx rule export
+│   │   └── *.test.tsx              # SSR component render tests
+│   └── src/lib/                    # API clients, formatting, event filtering & tests
+├── data/                           # Modified_SQL_Dataset.csv & runtime SQLite DB
+└── docs/                           # Architecture, Model, API, Dataset & Security notes
 ```
 
 ---
 
-## 📚 Documentation
+## Setup & Commands
 
-Open **Notifications** on a running SQL-Sniffer server to configure SMTP and
-Telegram independently. For Telegram, create a bot with @BotFather, open its
-private chat and press **Start**, then save the token and your numeric user
-ID. The bot has no inbound message handler. Use the test button to check
-delivery. Credentials stay on the server; protect the database and its backups
-with filesystem permissions. For remote administration, set
-`SQL_SNIFFER_ADMIN_TOKEN` and use HTTPS or a trusted tunnel.
+### 1. Install dependencies
 
-Under **Model & Preferences → Storage location**, choose browser storage
-(IndexedDB) or the server's SQLite database. The default database is
-`runtime/sql-sniffer.db`; use `SQL_SNIFFER_DB_PATH` to put it on a persistent
-volume. Switching compares events, trainings, results and the selected detector
-and asks for a decision only when matching entries disagree. It updates the
-destination and leaves the source intact. Server log collection always writes
-to SQLite. The Vercel build uses browser storage and does not have a persistent
-database or a notification worker.
+```bash
+npm install
+# Python ML stack (Debian/Ubuntu):
+apt-get install python3-sklearn python3-numpy python3-scipy python3-pandas python3-joblib
+# Or with pip inside a virtual environment:
+pip install -r ml/requirements.txt
+```
 
-| Doc | Contents |
-|---|---|
-| [ARCHITECTURE.md](docs/ARCHITECTURE.md) | System design, data flow, thesis-stage mapping, DB schema |
-| [MODEL.md](docs/MODEL.md) | ML pipeline, features, results, comparison vs thesis, retraining |
-| [API.md](docs/API.md) | REST endpoint reference with examples |
-| [DATASET.md](docs/DATASET.md) | Datasets, labels, overlap finding, sources |
-| [DEPLOYMENT_MAC.md](docs/DEPLOYMENT_MAC.md) | Step-by-step macOS deployment |
+Verify real `scikit-learn` is active:
+
+```bash
+python3 ml/engine.py info
+```
+
+Expected output includes `"backend": "scikit-learn"` and `"sklearn_available": true`.
+
+### 2. Run in development or production
+
+```bash
+npm run dev       # Starts Express + Vite middleware on port 3000
+npm run build     # Builds frontend/dist
+npm run start     # Runs production server
+```
+
+### 3. Regenerate ML research benchmarks & XAI artifact
+
+```bash
+python3 ml/research.py
+```
+
+### 4. Tests & static checks
+
+```bash
+npm test          # Runs backend, frontend lib, and frontend component tests (node:test via tsx)
+npm run lint      # Runs TypeScript checks for both frontend and server
+```
 
 ---
 
-## ⚠️ Scope & ethics
+## Security & Scope Notes
 
-SQL-Sniffer **detects and alerts** — it does not execute SQL or attack anything. It
-only *classifies* query strings. Use it to defend your own applications. The
-bundled attack payloads exist solely to train and demonstrate the detector.
+- All mutating endpoints (training, benchmark regeneration, temporary IP blocking/unblocking, WAF rule export, isolated E2E lab execution) require **Superadmin** authentication.
+- The **End-to-End Lab** runs exclusively against a disposable `:memory:` SQLite database using parameterized queries (`?`) and never reads or modifies the production database.
+- Temporary IP blocks strictly validate IPv4/IPv6 addresses, clamp TTL (`1–10,080` minutes), auto-expire stale entries, and strip control/injection characters from generated WAF comments.
+- Environment configuration template: `.env.example`. Do not commit secrets or live database files.
 
-## 🙏 Credits
+---
 
-Based on the thesis by **Alqaiyas Qasim Al Sulaimi**, supervised by Dr. Waseem
-Raja Anwar and Dr. Nabil Sahli, German University of Technology in Oman (2026).
-Datasets: Kaggle *biggest-sql-injection-dataset* and the GitHub *SQL-Injection-Detection* corpus.
+## Documentation
+
+| Document | Contents |
+|---|---|
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | System design and data flow |
+| [`docs/MODEL.md`](docs/MODEL.md) | ML pipeline, features, and evaluation notes |
+| [`docs/API.md`](docs/API.md) | REST endpoint reference |
+| [`docs/DATASET.md`](docs/DATASET.md) | Dataset overview and label notes |
+| [`docs/SECURITY.md`](docs/SECURITY.md) | Security model and deployment hardening |

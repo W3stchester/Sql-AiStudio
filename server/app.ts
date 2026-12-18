@@ -31,6 +31,14 @@ import {
   type DatasetRow,
   type PortableModel,
 } from './ml.ts'
+import { runIsolatedE2eLab } from './labDemo.ts'
+import {
+  addOrUpdateBlock,
+  checkIpBlocked,
+  generateWafRules,
+  loadActiveBlocks,
+  removeBlock,
+} from './mitigation.ts'
 import { PythonMlBridge } from './pythonMl.ts'
 import {
   assertSafeLogPath,
@@ -769,6 +777,14 @@ export function createApiApp(options: AppOptions = {}): { app: Express; store: M
       ? ''
       : writeAccessLog(defaultLogPath, sourceIp, method, `${reqPath}?q=${encodeURIComponent(query)}`, userAgent, INLINE_SCAN_REFERER)
 
+    const blockedSource = checkIpBlocked(store, sourceIp, false)
+    let explainability = null
+    try {
+      explainability = await pythonMl.explainQuery(query, 8)
+    } catch {
+      explainability = null
+    }
+
     const baseEvent: Omit<StoredEvent, 'id' | 'record_key'> = {
       ...result,
       ts: eventTimestamp(),
@@ -783,6 +799,13 @@ export function createApiApp(options: AppOptions = {}): { app: Express; store: M
       ...geo,
       alerted: 0,
     }
+    const extraMeta = {
+      attack_type_method: result.attack_type_method || 'post-detection-rule-tagging',
+      normalized_query: explainability?.normalized_query ?? result.normalized_query,
+      normalization_changed: explainability?.normalization_changed ?? result.normalization_changed,
+      ...(explainability ? { explainability } : {}),
+      ...(blockedSource ? { source_ip_blocked: true } : {}),
+    }
 
     if (browser) {
       const id = randomUUID().replace(/-/g, '')
@@ -790,6 +813,7 @@ export function createApiApp(options: AppOptions = {}): { app: Express; store: M
         !readOnlyViewer && result.prediction === 1 ? startEventAlertDispatch(store, { ...baseEvent, id }) : null
       res.json({
         ...baseEvent,
+        ...extraMeta,
         id,
         record_key: id,
         ...(readOnlyViewer ? { read_only: true } : {}),
@@ -807,6 +831,7 @@ export function createApiApp(options: AppOptions = {}): { app: Express; store: M
         : null
     res.json({
       ...saved,
+      ...extraMeta,
       ...(alertDelivery ? { alert_delivery: alertDelivery } : {}),
     })
   })
@@ -2372,6 +2397,100 @@ export function createApiApp(options: AppOptions = {}): { app: Express; store: M
       return
     }
     res.json(serializeBackupStatus(store, backupBaseDir))
+  })
+
+  // ---- ML Research, Explainability, Mitigation & Isolated E2E Lab ----
+  app.get('/api/model/research', requireAuth, async (_req: Request, res: Response) => {
+    const info = await pythonMl.info()
+    const researchPath = resolve(baseDir, 'ml', 'artifacts', 'research_metrics.json')
+    if (!existsSync(researchPath)) {
+      res.status(404).json({ error: 'Research benchmark artifact not found. Run generation first.', runtime: info })
+      return
+    }
+    try {
+      const data = JSON.parse(readFileSync(researchPath, 'utf8')) as Record<string, unknown>
+      res.json({ ...data, runtime: info })
+    } catch {
+      res.status(500).json({ error: 'Could not read research benchmark artifact.', runtime: info })
+    }
+  })
+
+  app.post('/api/model/research/run', requireAdmin, async (_req: Request, res: Response) => {
+    try {
+      const info = await pythonMl.info()
+      if (!info.sklearn_available) {
+        res.status(400).json({ error: 'scikit-learn is not installed in the Python runtime.' })
+        return
+      }
+      const data = await pythonMl.runResearchBenchmark()
+      res.json({ ...data, runtime: info })
+    } catch {
+      res.status(500).json({ error: 'Failed to regenerate research benchmark.' })
+    }
+  })
+
+  app.post('/api/scan/explain', requireAuth, express.json({ limit: '16kb' }), async (req: Request, res: Response) => {
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {}
+    const query = typeof body.query === 'string' ? body.query.trim() : ''
+    if (!query) {
+      res.status(400).json({ error: 'Query must be a non-empty string.' })
+      return
+    }
+    if (query.length > MAX_QUERY) {
+      res.status(400).json({ error: `Query exceeds maximum length of ${MAX_QUERY} characters.` })
+      return
+    }
+    const explanation = await pythonMl.explainQuery(query, 8)
+    res.json(explanation)
+  })
+
+  app.get('/api/mitigation/blocks', requireAuth, (_req: Request, res: Response) => {
+    res.json({
+      blocks: loadActiveBlocks(store),
+      prevention_note:
+        'Temporary IP blocking and WAF rules provide defense-in-depth (IDS/IPS). Root-cause SQLi prevention requires parameterized queries.',
+    })
+  })
+
+  app.post('/api/mitigation/blocks', requireAdmin, express.json({ limit: '8kb' }), (req: Request, res: Response) => {
+    const ctx = res.locals.auth as RequestAuthContext
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {}
+    try {
+      const entry = addOrUpdateBlock(store, {
+        ip: body.ip,
+        reason: body.reason,
+        ttl_minutes: body.ttl_minutes,
+        created_by: ctx.user?.username || 'admin',
+      })
+      res.status(201).json({ block: entry, blocks: loadActiveBlocks(store) })
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid block request.' })
+    }
+  })
+
+  app.delete('/api/mitigation/blocks/:ip', requireAdmin, (req: Request, res: Response) => {
+    const rawIp = decodeURIComponent(String(req.params.ip || ''))
+    if (!removeBlock(store, rawIp)) {
+      res.status(404).json({ error: 'IP address is not currently blocked.' })
+      return
+    }
+    res.json({ ok: true, blocks: loadActiveBlocks(store) })
+  })
+
+  app.get('/api/mitigation/waf-rules', requireAdmin, (_req: Request, res: Response) => {
+    res.json(generateWafRules(store))
+  })
+
+  app.post('/api/lab/run-e2e', requireAdmin, async (_req: Request, res: Response) => {
+    try {
+      const report = await runIsolatedE2eLab({
+        detect: (q) => runDetection(q, undefined, undefined, true),
+        explain: (q) => pythonMl.explainQuery(q, 5),
+      })
+      res.json(report)
+    } catch {
+      res.status(500).json({ error: 'Failed to execute isolated end-to-end lab.' })
+    }
   })
 
   const stopTelegramListener = startTelegramCallbackListener(store)

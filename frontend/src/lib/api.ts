@@ -269,4 +269,88 @@ export async function downloadBatchScanExport(
   window.setTimeout(() => URL.revokeObjectURL(url), 2000)
 }
 
+export function getResearchBenchmark(signal?: AbortSignal): Promise<import('../types').ResearchBenchmark> {
+  return getJson<import('../types').ResearchBenchmark>('/api/model/research', signal)
+}
+
+export async function runResearchBenchmark(): Promise<import('../types').ResearchBenchmark> {
+  const res = await fetch('/api/model/research/run', {
+    method: 'POST',
+    credentials: 'include',
+    headers: { Accept: 'application/json', ...adminHeaders() },
+  })
+  const data = await res.json().catch(() => null)
+  if (!res.ok) {
+    throw new Error(data?.error || `Benchmark failed (${res.status})`)
+  }
+  return data as import('../types').ResearchBenchmark
+}
+
+export async function postExplainQuery(query: string, signal?: AbortSignal): Promise<import('../types').QueryExplanation> {
+  const res = await fetch('/api/scan/explain', {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json', ...getAuthHeaders() },
+    body: JSON.stringify({ query }),
+    signal,
+  })
+  const data = await res.json().catch(() => null)
+  if (!res.ok) {
+    throw new Error(data?.error || `Explanation failed (${res.status})`)
+  }
+  return data as import('../types').QueryExplanation
+}
+
+export function getBlockedIps(signal?: AbortSignal): Promise<{ blocks: import('../types').BlockedIpEntry[]; prevention_note: string }> {
+  return getJson<{ blocks: import('../types').BlockedIpEntry[]; prevention_note: string }>('/api/mitigation/blocks', signal)
+}
+
+export async function postBlockIp(payload: {
+  ip: string
+  ttl_minutes: number
+  reason?: string
+}): Promise<{ block: import('../types').BlockedIpEntry; blocks: import('../types').BlockedIpEntry[] }> {
+  const res = await fetch('/api/mitigation/blocks', {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json', ...adminHeaders() },
+    body: JSON.stringify(payload),
+  })
+  const data = await res.json().catch(() => null)
+  if (!res.ok) {
+    throw new Error(data?.error || `Block failed (${res.status})`)
+  }
+  return data as { block: import('../types').BlockedIpEntry; blocks: import('../types').BlockedIpEntry[] }
+}
+
+export async function deleteBlockedIp(ip: string): Promise<{ ok: boolean; blocks: import('../types').BlockedIpEntry[] }> {
+  const res = await fetch(`/api/mitigation/blocks/${encodeURIComponent(ip)}`, {
+    method: 'DELETE',
+    credentials: 'include',
+    headers: { Accept: 'application/json', ...adminHeaders() },
+  })
+  const data = await res.json().catch(() => null)
+  if (!res.ok) {
+    throw new Error(data?.error || `Unblock failed (${res.status})`)
+  }
+  return data as { ok: boolean; blocks: import('../types').BlockedIpEntry[] }
+}
+
+export function getWafRules(signal?: AbortSignal): Promise<import('../types').WafRuleBundle> {
+  return getJson<import('../types').WafRuleBundle>('/api/mitigation/waf-rules', signal)
+}
+
+export async function postRunE2eLab(): Promise<import('../types').LabRunReport> {
+  const res = await fetch('/api/lab/run-e2e', {
+    method: 'POST',
+    credentials: 'include',
+    headers: { Accept: 'application/json', ...adminHeaders() },
+  })
+  const data = await res.json().catch(() => null)
+  if (!res.ok) {
+    throw new Error(data?.error || `Lab run failed (${res.status})`)
+  }
+  return data as import('../types').LabRunReport
+}
+
 

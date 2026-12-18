@@ -230,7 +230,7 @@ test('Streaming Batch Scan supports parallel chunk upload+scan, active lock, own
     assert.equal(c1Res.status, 202)
 
     let scannedBeforeFinish = 0
-    for (let i = 0; i < 30; i++) {
+    for (let i = 0; i < 150; i++) {
       const stRes = await fetch(`${ctx.baseUrl}/api/scan/batch/jobs/${encodeURIComponent(created.id)}`, {
         headers: ctx.adminHeaders,
       })

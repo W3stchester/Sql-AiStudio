@@ -22,6 +22,7 @@ import { clampScorePercent, getScoreTone } from '../lib/modelMetrics'
 import { adminHeaders } from '../lib/storage'
 import ChoiceMenu from './ChoiceMenu'
 import Dialog from './Dialog'
+import MlResearchPanel from './MlResearchPanel'
 import { ModelLabSkeleton, SkeletonLine } from './Skeleton'
 
 const STAGE_ORDER: { id: TrainingStage; label: string }[] = [
@@ -858,6 +859,8 @@ export default function ModelLab({
           </>
         )}
       </section>
+
+      <MlResearchPanel readOnly={readOnly} />
 
       {pendingDeleteJob && (
         <Dialog
