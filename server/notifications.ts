@@ -1223,17 +1223,6 @@ export async function sendChannelAlertDetailed(
   })
 }
 
-export async function sendChannelAlert(
-  channel: AlertChannel,
-  settings: EmailChannelConfig | TelegramChannelConfig,
-  subject: string,
-  text: string,
-  payload?: ChannelAlertPayload,
-): Promise<boolean> {
-  const res = await sendChannelAlertDetailed(channel, settings, subject, text, payload)
-  return res.ok
-}
-
 export async function sendChannelTestAlertDetailed(
   channel: AlertChannel,
   settings: EmailChannelConfig | TelegramChannelConfig,
@@ -1268,14 +1257,6 @@ export async function sendChannelTestAlertDetailed(
     html: email.html,
     telegram,
   })
-}
-
-export async function sendChannelTestAlert(
-  channel: AlertChannel,
-  settings: EmailChannelConfig | TelegramChannelConfig,
-): Promise<boolean> {
-  const res = await sendChannelTestAlertDetailed(channel, settings)
-  return res.ok
 }
 
 const SAFE_ATTACHMENT_NAME_RE = /^[A-Za-z0-9._-]{1,120}\.(csv|json|pdf)$/

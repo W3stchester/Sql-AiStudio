@@ -202,20 +202,6 @@ Details + the thesis 9-stage mapping: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE
 
 ---
 
-## 🤖 Built by a multi-agent swarm (ruflo)
-
-This project was implemented as a coordinated **multi-agent swarm** using
-[**ruflo**](https://github.com/ruvnet/ruflo) — a Researcher, ML Engineer, Backend
-Engineer, Frontend Engineer, Docs Writer, Security Reviewer, and Integrator/QA,
-coordinated by an orchestrator, with the Frontend and Docs tracks built **in
-parallel** against a frozen API contract.
-
-- 📋 The full plan, topology, agent roster & task DAG: [`docs/IMPLEMENTATION_PLAN.md`](docs/IMPLEMENTATION_PLAN.md)
-- 🛠️ Installing & driving ruflo: [`docs/RUFLO_GUIDE.md`](docs/RUFLO_GUIDE.md)
-- ⚙️ Ready-to-run swarm config: [`ruflo/`](ruflo/)
-
----
-
 ## 📁 Project structure
 
 ```
@@ -235,8 +221,7 @@ sql-sniffer/
 │   └── simulate_traffic.py #   demo traffic generator
 ├── frontend/               # React + Vite + TS dashboard  (dist/ committed)
 ├── data/                   # datasets (Modified_* = train, clean_* = eval)
-├── docs/                   # architecture, model, api, dataset, deployment, ruflo plan
-├── ruflo/                  # multi-agent swarm config
+├── docs/                   # architecture, model, api, dataset, deployment
 ├── config.py               # central configuration (.env driven)
 ├── requirements.txt        # pinned Python deps
 ├── setup.sh / run.sh       # macOS one-command setup & run
@@ -271,8 +256,6 @@ database or a notification worker.
 | [API.md](docs/API.md) | REST endpoint reference with examples |
 | [DATASET.md](docs/DATASET.md) | Datasets, labels, overlap finding, sources |
 | [DEPLOYMENT_MAC.md](docs/DEPLOYMENT_MAC.md) | Step-by-step macOS deployment |
-| [IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md) | Multi-agent (ruflo) plan |
-| [RUFLO_GUIDE.md](docs/RUFLO_GUIDE.md) | Installing & driving the ruflo swarm |
 
 ---
 

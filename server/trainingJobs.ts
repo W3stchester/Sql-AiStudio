@@ -20,14 +20,6 @@ import type { MemoryStore, ModelRunMeta, PortableRun } from './store.ts'
 
 export type TrainingStage = 'queued' | 'parsing' | 'splitting' | 'vectorizing' | 'training' | 'finalizing'
 
-export const TRAINING_STAGE_ORDER: TrainingStage[] = [
-  'parsing',
-  'splitting',
-  'vectorizing',
-  'training',
-  'finalizing',
-]
-
 export const TRAINING_STAGE_LABELS: Record<TrainingStage, string> = {
   queued: 'Waiting in training queue',
   parsing: 'Reading & validating CSV',

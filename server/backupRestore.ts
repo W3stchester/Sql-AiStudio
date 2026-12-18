@@ -1160,7 +1160,7 @@ export function inspectBackupRestore(
     let onlyOnServer = 0
     let newFromBackup = 0
 
-    for (const [lower, srvUser] of srvByName.entries()) {
+    for (const [lower] of srvByName.entries()) {
       if (!bakByName.has(lower)) onlyOnServer++
     }
     for (const [lower, bakUser] of bakByName.entries()) {

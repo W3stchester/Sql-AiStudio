@@ -1,7 +1,5 @@
 # Security Review & Sign-off
 
-Output of the **Security Reviewer** agent (see
-[`../ruflo/agents/security-reviewer.md`](../ruflo/agents/security-reviewer.md)).
 This is a *defensive* security tool; the review confirms it cannot be turned into
 an offensive one and that it handles secrets and input safely.
 

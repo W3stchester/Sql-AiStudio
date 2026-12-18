@@ -356,7 +356,6 @@ export interface ExecuteBatchScanParams {
 function finalizeBatchResponse(
   params: ExecuteBatchScanParams,
   events: BatchScanEvent[],
-  probs: number[],
   suspicious: number,
   riskSum: number,
   peakRisk: number,
@@ -491,7 +490,6 @@ export function executeBatchScan(params: ExecuteBatchScanParams): BatchScanRespo
   return finalizeBatchResponse(
     params,
     events,
-    probs,
     suspicious,
     riskSum,
     peakRisk,
@@ -516,7 +514,6 @@ export async function executeBatchScanAsync(params: ExecuteBatchScanParams): Pro
   const lastYieldAt = { value: performance.now() }
 
   const events: BatchScanEvent[] = []
-  const probs: number[] = new Array(parsed.rows.length)
   const byTypeMap = new Map<string, number>()
   const byIpMap = new Map<string, { count: number; country: string | null }>()
   const byDomainMap = new Map<string, number>()
@@ -545,7 +542,6 @@ export async function executeBatchScanAsync(params: ExecuteBatchScanParams): Pro
       const i = start + k
       const row = parsed.rows[i]
       const prob = sliceProbs[k]
-      probs[i] = prob
 
       const det = detectionResult(row.query, prob, modelId)
       const riskPct = det.confidence * 100
@@ -604,7 +600,6 @@ export async function executeBatchScanAsync(params: ExecuteBatchScanParams): Pro
   return finalizeBatchResponse(
     params,
     events,
-    probs,
     suspicious,
     riskSum,
     peakRisk,

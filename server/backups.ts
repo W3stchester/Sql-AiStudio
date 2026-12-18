@@ -583,7 +583,6 @@ function asciiSafe(text: string, maxLen = 120): string {
 
 function buildServerPdfBackup(
   events: StoredEvent[],
-  customModelNames: Record<string, string>,
   config: BackupScheduleConfig,
   trigger: 'scheduled' | 'manual',
   now: Date,
@@ -985,7 +984,7 @@ async function runBackupSerialized(
       attachments.push({
         filename,
         format,
-        content: buildServerPdfBackup(matched, customModelNames, config, options.trigger, now),
+        content: buildServerPdfBackup(matched, config, options.trigger, now),
         mimeType: 'application/pdf',
       })
     }

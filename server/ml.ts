@@ -10,12 +10,6 @@ export const DEFAULT_MODEL_ID = 'default-logistic'
 
 export type AlgorithmId = 'logistic' | 'svm' | 'forest' | 'bayes'
 
-export interface AlgorithmInfo {
-  id: AlgorithmId
-  name: string
-  description: string
-}
-
 export const ALGORITHMS: Record<AlgorithmId, { name: string; description: string }> = {
   logistic: {
     name: 'Logistic Regression',

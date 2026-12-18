@@ -3,7 +3,6 @@
 
 import type {
   AlertDeliveryJob,
-  BatchScanResponse,
   EventsResponse,
   HealthResponse,
   ModelResponse,
@@ -112,20 +111,6 @@ export async function updateTelemetryScope(scope: string[] | null): Promise<{ sc
   return data as { scope: string[] | null; sources: TelemetrySourceOption[] }
 }
 
-export async function postReset(signal?: AbortSignal): Promise<{ status: string; cleared: number }> {
-  const res = await fetch('/api/reset', {
-    method: 'POST',
-    credentials: 'include',
-    headers: { Accept: 'application/json', ...adminHeaders() },
-    signal,
-  })
-  if (!res.ok) {
-    const data = await res.json().catch(() => null)
-    throw new Error(data?.error || `Reset failed (${res.status})`)
-  }
-  return (await res.json()) as { status: string; cleared: number }
-}
-
 export async function postScan(
   query: string,
   sourceIp?: string,
@@ -149,34 +134,6 @@ export function getAlertDelivery(jobId: string, signal?: AbortSignal): Promise<A
   return getJson<AlertDeliveryJob>(`/api/alerts/${encodeURIComponent(jobId)}`, signal)
 }
 
-export async function postBatchScan(
-  file: File,
-  options: {
-    modelId: string
-    modelName?: string
-    trainedModel?: Record<string, unknown>
-    signal?: AbortSignal
-  },
-): Promise<BatchScanResponse> {
-  const form = new FormData()
-  form.append('dataset', file, file.name)
-  form.append('model_id', options.modelId)
-  if (options.modelName) form.append('model_name', options.modelName)
-  if (options.trainedModel) form.append('trained_model', JSON.stringify(options.trainedModel))
-
-  const res = await fetch('/api/scan/batch', {
-    method: 'POST',
-    credentials: 'include',
-    headers: { Accept: 'application/json', ...getAuthHeaders() },
-    body: form,
-    signal: options.signal,
-  })
-  const data = await res.json().catch(() => null)
-  if (!res.ok) {
-    throw new Error(data?.error || `Batch scan failed (${res.status})`)
-  }
-  return data as BatchScanResponse
-}
 
 export async function getActiveJobsSummary(signal?: AbortSignal): Promise<import('../types').ActiveJobsSummary> {
   return getJson<import('../types').ActiveJobsSummary>('/api/jobs/active-summary', signal)
