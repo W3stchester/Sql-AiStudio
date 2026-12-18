@@ -272,11 +272,15 @@ code, pre, .source-ip, .mono { font-family: var(--font-mono); }
   color: var(--text-primary);
 }
 .nav-item.nav-active {
-  background: var(--accent-soft);
-  color: #93c5fd;
+  background: transparent;
+  color: #e2e8f0;
   font-weight: 600;
 }
-.nav-item.nav-active svg { color: var(--accent); }
+.nav-item.nav-active:hover {
+  background: rgba(148, 163, 184, 0.06);
+  color: #f8fafc;
+}
+.nav-item.nav-active svg { color: #60a5fa; }
 
 .nav-group {
   display: flex;
@@ -300,12 +304,16 @@ code, pre, .source-ip, .mono { font-family: var(--font-mono); }
   color: var(--text-primary);
 }
 .nav-item-split.nav-active {
-  background: var(--accent-soft);
-  color: #93c5fd;
+  background: transparent;
+  color: #e2e8f0;
   font-weight: 600;
 }
+.nav-item-split.nav-active:hover {
+  background: rgba(148, 163, 184, 0.06);
+  color: #f8fafc;
+}
 .nav-item-split.nav-active .nav-item-link svg {
-  color: var(--accent);
+  color: #60a5fa;
 }
 .nav-item-link {
   flex: 1 1 auto;
@@ -369,12 +377,16 @@ code, pre, .source-ip, .mono { font-family: var(--font-mono); }
   color: var(--text-primary);
 }
 .nav-subitem.nav-subitem-active {
-  background: rgba(56, 189, 248, 0.12);
-  color: #93c5fd;
+  background: transparent;
+  color: #e2e8f0;
   font-weight: 600;
 }
+.nav-subitem.nav-subitem-active:hover {
+  background: rgba(148, 163, 184, 0.06);
+  color: #f8fafc;
+}
 .nav-subitem.nav-subitem-active svg {
-  color: var(--accent);
+  color: #60a5fa;
 }
 
 .sidebar-status {
